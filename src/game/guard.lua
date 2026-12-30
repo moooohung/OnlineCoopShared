@@ -2,6 +2,13 @@
 local G = {}
 MP_Guard = G
 local net = MP_Net
+local function leader()
+    return MP_Sync and MP_Sync.roomLeader and MP_Sync.roomLeader() or 1
+end
+local function authority()
+    if MP_Sync and MP_Sync.isRoomLeader then return MP_Sync.isRoomLeader() end
+    return net.isHost()
+end
 local clock = (rom.socket or require("socket")).gettime
 local function sync() return MP_Sync end
 local function available()
@@ -60,7 +67,7 @@ function G.choose(u,d,original)
     local best,visible,id,chosen
     for slot=1,net.MAX_PLAYERS do
         local other
-        if slot==1 then
+        if slot==(net.mySlot or 1) then
             if G.canTarget(h) then other=h.ObjectId end
         else other=G.aimable(slot) end
         if other then
@@ -114,7 +121,7 @@ function G.friendFor(u,d)
         return id,slot
     end
     if not MP_Combat.steered(u) then return end
-    if not net.isHost() then
+    if not authority() then
         local slot=u.CombatPose.target
         if slot==net.mySlot then return end
         return candidate(slot),slot
@@ -129,16 +136,16 @@ function G.friendFor(u,d)
 end
 
 local function nearest(u, original, data)
-    if not available() or not net.isHost() or not standard(u) then return original end
+    if not available() or not authority() or not standard(u) then return original end
     local id,chosen=G.choose(u,data or u,original)
     u.SharedTarget,u.TargetSlot=id,chosen
-    if chosen and chosen~=1 then u.LastGhostTarget=id end
+    if chosen and chosen~=(net.mySlot or 1) then u.LastGhostTarget=id end
     return id
 end
 
 local function wakeForGuest(u)
     if not u.CanBeAggroed or u.IsAggroed or not u.AIAggroRange or CurrentRun.CurrentRoom.BlockAggro then return end
-    for slot = 2, net.MAX_PLAYERS do
+    for slot = 1, net.MAX_PLAYERS do
         local id = G.aimable(slot)
         if id and GetDistance({Id=u.ObjectId, DestinationId=id}) <= u.AIAggroRange then
             thread(AggroUnit, u)
@@ -154,7 +161,7 @@ local function pose(u, event)
     u.PoseSeq = (u.PoseSeq or 0) + 1
     return {e=event, rk=u.MPReg, sk=u.MPSpawnKey, seq=u.PoseSeq,
         x=p.X, y=p.Y, a=GetAngle({Id=u.ObjectId}), attack=u.Swing or 0,
-        phase=u.SwingPhase or "idle", target=u.SwingTarget or u.TargetSlot or 1}
+        phase=u.SwingPhase or "idle", target=u.SwingTarget or u.TargetSlot or (net.mySlot or 1)}
 end
 
 local function phase(u, value)
@@ -213,7 +220,7 @@ local function replay(u, m)
 end
 
 function G.receive(from, m, reliable)
-    if from ~= 1 or net.isHost() or not available() or m.rk ~= sync().room.key then return end
+    if from ~= leader() or authority() or not available() or m.rk ~= sync().room.key then return end
     local u = sync().room.byKey[m.sk]
     if not standard(u) or type(m.seq) ~= "number" or type(m.attack) ~= "number"
         or type(m.x) ~= "number" or type(m.y) ~= "number" or type(m.a) ~= "number" then return end
@@ -275,7 +282,7 @@ function G.tick()
     local t = clock()
     for _, u in pairs(sync().room.byKey) do
         if standard(u) and u.ActivationFinished then
-            if net.isHost() then
+            if authority() then
                 if t >= (u.NextPose or 0) then
                     wakeForGuest(u)
                     u.NextPose = t + 0.065
@@ -302,7 +309,7 @@ function G.install(hook)
         end
     end
     hook("SetupAI", function(base, u, ...)
-        if not net.isHost() and available() and standard(u) then
+        if not authority() and available() and standard(u) then
             if u.FollowGuard then return end
             -- SetupAI is also called on the activation thread. Never block that thread.
             local args = table.pack(...)
@@ -333,7 +340,7 @@ function G.install(hook)
         if G.nearPlayer(data or u) then
             local friend,slot=nil,nil
             sync().guard("nearPlayer",function() friend,slot=G.friendFor(u,data) end)
-            if net.isHost() and slot then u.AimSlot=slot end
+            if authority() and slot then u.AimSlot=slot end
             if friend then return G.asPlayer(friend,base,u,data,...) end
             return base(u,data,...)
         end
@@ -408,7 +415,7 @@ function G.install(hook)
     end
     MP_Combat.attackBase = game.DoAttack
     hook("DoAttack", function(base, u, data, ...)
-        if not net.isHost() then
+        if not authority() then
             sync().guard("atGate", sync().atGate, u)
             sync().guard("await", MP_Combat.await, u)
         end
@@ -423,7 +430,7 @@ function G.install(hook)
         sync().guard("stageWait", MP_Combat.awaitStage, u)
         sync().guard("combatWind", MP_Combat.begin, u, data)
         sync().guard("combatQuiet", MP_Combat.quiet, u, data)
-        if not (available() and net.isHost() and standard(u) and data and data.WeaponName == "GuardMelee") then
+        if not (available() and authority() and standard(u) and data and data.WeaponName == "GuardMelee") then
             local co = MP_Combat.enter()
             local token = sync().guard("doing", MP_Combat.doing, u, data)
             local values = table.pack(base(u, data, ...))
@@ -435,7 +442,7 @@ function G.install(hook)
             and (data.TargetId == u.SharedTarget or data.TargetId == u.LastGhostTarget or data.TargetId == CurrentRun.Hero.ObjectId) then
             data.TargetId = nearest(u, CurrentRun.Hero.ObjectId,data) or data.TargetId
         end
-        u.SwingTarget = u.TargetSlot or 1
+        u.SwingTarget = u.TargetSlot or (net.mySlot or 1)
         u.Swing = (u.Swing or 0) + 1
         sync().guard("guardStart", phase, u, "windup")
         local values = table.pack(base(u, data, ...))
@@ -462,7 +469,7 @@ function G.install(hook)
         local result = sync().guard("combatShot", MP_Combat.shot, u, data, ...)
         if result == true then return end
         if type(result) == "table" then data = result end
-        if net.isHost() and available() and standard(u) and data.WeaponName == "GuardMelee" and u.SwingPhase == "windup" then
+        if authority() and available() and standard(u) and data.WeaponName == "GuardMelee" and u.SwingPhase == "windup" then
             sync().guard("guardFire", phase, u, "strike")
         end
         return base(u, data, ...)

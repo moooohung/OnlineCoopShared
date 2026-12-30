@@ -3,6 +3,13 @@
 local C = {}
 MP_Combat = C
 local net = MP_Net
+local function leader()
+    return MP_Sync and MP_Sync.roomLeader and MP_Sync.roomLeader() or 1
+end
+local function authority()
+    if MP_Sync and MP_Sync.isRoomLeader then return MP_Sync.isRoomLeader() end
+    return net.isHost()
+end
 local now = (rom.socket or require("socket")).gettime
 
 local function finite(v)
@@ -101,7 +108,7 @@ end
 
 -- Whether the host is steering this enemy right now.
 function C.steered(u)
-    return active(u) and (net.isHost() or fresh(u)) or false
+    return active(u) and (authority() or fresh(u)) or false
 end
 
 -- When a boss changes stage, every game runs the change by itself, and the
@@ -118,7 +125,7 @@ local function here() local co,main = coroutine.running() return co and not main
 function C.stageTarget(u,data)
     if not C.changing(u) then return end
     local a=u.StageAim
-    if net.isHost() then
+    if authority() then
         if not a then
             local _,slot=MP_Guard.choose(u,{},CurrentRun.Hero.ObjectId)
             a={slot=slot or 1,used=true}
@@ -146,7 +153,7 @@ end
 
 function C.receiveStageAim(from,m)
     local r=MP_Sync.room
-    local u=from==1 and not net.isHost() and m.rk==r.key and r.combatUnits and r.combatUnits[m.key]
+    local u=from==leader() and not authority() and m.rk==r.key and r.combatUnits and r.combatUnits[m.key]
     if u and u.IsBoss and finite(m.slot) then u.StageAim={slot=m.slot,at=now(),facing=finite(m.a) and m.a or nil} end
 end
 
@@ -159,7 +166,7 @@ function C.pick(u, data, original)
     if not active(u) or (original and original ~= CurrentRun.Hero.ObjectId and original ~= CurrentRun.CurrentRoom.InvisTargetId) then return original end
     data = data or u
     if MP_Guard.special(data) then return original end
-    if not net.isHost() then
+    if not authority() then
         if fresh(u) then return target(u.CombatPose.target) or original end
         return original
     end
@@ -178,7 +185,7 @@ local function frame(u, event)
     if event~="pose" then u.LastPose={x=p.X,y=p.Y,a=GetAngle({Id=u.ObjectId}) or 0,t=now()} end
     return {e=event, rk=u.MPReg or u.MPHelper, sk=u.MPSpawnKey, key=u.CombatKey, n=u.Name,
         seq=u.FrameSeq, x=p.X, y=p.Y, a=GetAngle({Id=u.ObjectId}),
-        target=u.AimSlot or 1, th=u.AIEndHealthThreshold, stage=u.CurrentPhase, ai=u.AIStageActive,
+        target=u.AimSlot or (net.mySlot or 1), th=u.AIEndHealthThreshold, stage=u.CurrentPhase, ai=u.AIStageActive,
         boss=u.IsBoss == true, attack=u.AttackNumber or 0, w=u.SharedWeapon,
         still=IsMoving and not IsMoving({Id=u.ObjectId}) or nil, pf=not u.IsBoss and config.HostAttacks~=false or nil,
         bb=u.IsBoss and config.HostAttacks~=false or nil,
@@ -186,7 +193,7 @@ local function frame(u, event)
 end
 
 function C.begin(u, data)
-    if not active(u) or not net.isHost() or not data or not data.WeaponName then return end
+    if not active(u) or not authority() or not data or not data.WeaponName then return end
     u.AttackNumber = (u.AttackNumber or 0) + 1
     u.AimSlot = targetSlot(data.TargetId) or u.AimSlot
     if u.IsBoss and u.SharedWeapon then
@@ -372,7 +379,7 @@ local performing = setmetatable({}, {__mode="k"}) -- coroutines that carry out t
 local acting = setmetatable({}, {__mode="k"})     -- host: coroutines inside an attack
 
 function C.follows(u)
-    return type(u)=="table" and not net.isHost() and not u.IsBoss and config.HostAttacks~=false
+    return type(u)=="table" and not authority() and not u.IsBoss and config.HostAttacks~=false
         and C.attackBase~=nil and active(u) and fresh(u) and u.CombatPose.pf==true or false
 end
 
@@ -392,7 +399,7 @@ end
 -- (Charybdis' tentacles under water). Coming up by itself, the enemy came up
 -- twice. It waits for the host's.
 function C.await(u)
-    if net.isHost() or type(u)~="table" or u.IsBoss or not here() or performing[here()] or config.HostAttacks==false then return end
+    if authority() or type(u)~="table" or u.IsBoss or not here() or performing[here()] or config.HostAttacks==false then return end
     -- Just on its feet, nothing has been heard of the host's yet: Typhon's tail
     -- made its first strike by itself and missed the host's next attack over it.
     local heard = now()+1
@@ -511,7 +518,7 @@ function C.animate(args)
     local u = ActiveEnemies and ActiveEnemies[args.DestinationId]
     if type(u)=="table" and u.Name=="Charybdis" then
         if not args.Name:match("^Enemy_Charybdis_Spit") or not MP_Sync.route.runId or not net.isActive() or not MP_Sync.room.key or config.SharedCombat==false then return end
-        if not net.isHost() then return MP_Sync.hostInRoom() end
+        if not authority() then return MP_Sync.hostInRoom() end
         net.sendEvent({e="maw",rk=MP_Sync.room.key,b=args.Name})
         return
     end
@@ -519,13 +526,13 @@ function C.animate(args)
     if type(u)=="table" and u.MPTail then MP_Patterns.tailStrikes(u,args.Name) end
     if type(u)=="table" and not u.IsBoss then
         u.BodyName,u.BodyAt=args.Name,now()
-        if u.Charge and args.Name==u.Charge.anim and not u.Charge.gone and net.isHost() then u.Charge.gone=true charging(u,true) end
-        if u.Turning==args.Name and net.isHost() then
+        if u.Charge and args.Name==u.Charge.anim and not u.Charge.gone and authority() then u.Charge.gone=true charging(u,true) end
+        if u.Turning==args.Name and authority() then
             u.Turning=nil
             local m=active(u) and frame(u,"turned")
             if m then net.sendEvent(m) end
         end
-        if u.Spending==args.Name and net.isHost() then
+        if u.Spending==args.Name and authority() then
             u.Spending=nil
             local m=active(u) and frame(u,"spent")
             if m then net.sendEvent(m) end
@@ -534,7 +541,7 @@ function C.animate(args)
     end
     if type(u)~="table" or not u.CombatKey or not awake(u) or args.Name==u.DeathAnimation or not active(u) then return end
     -- (a jump the game itself carries out keeps its own: the host's aren't used then, see receiveBody)
-    if not net.isHost() then return not scripted(u) and fresh(u) and u.CombatPose.bb==true and sameStage(u,u.CombatPose) end
+    if not authority() then return not scripted(u) and fresh(u) and u.CombatPose.bb==true and sameStage(u,u.CombatPose) end
     local m = frame(u,"bossBody")
     if not m then return end
     local speed = args.SpeedMultiplier or args.PlaySpeed
@@ -574,10 +581,10 @@ function C.done(token) if token and doing[token.co]==token then doing[token.co]=
 
 function C.dress(kind,args)
     if drawing or type(args)~="table" or config.HostAttacks==false then return end
-    if kind=="fx" and args.Name=="CharybdisSpitFireFx" and not net.isHost() and MP_Sync.route.runId and net.isActive() then
+    if kind=="fx" and args.Name=="CharybdisSpitFireFx" and not authority() and MP_Sync.route.runId and net.isActive() then
         local c = ActiveEnemies and ActiveEnemies[args.DestinationId]
         if type(c)=="table" and c.Name=="Charybdis" and MP_Sync.hostInRoom() then return true end
-    elseif kind=="fx" and args.Name=="TyphonHeadGustSpawner" and not net.isHost() and MP_Sync.route.runId and net.isActive() then
+    elseif kind=="fx" and args.Name=="TyphonHeadGustSpawner" and not authority() and MP_Sync.route.runId and net.isActive() then
         local c = ActiveEnemies and ActiveEnemies[args.DestinationId]
         if type(c)=="table" and active(c) and MP_Sync.hostInRoom() then return true end
     end
@@ -587,7 +594,7 @@ function C.dress(kind,args)
     if not u.CombatKey or not awake(u) or not active(u) then return end
     if kind=="fx" and (type(args.Name)~="string" or d.covered[args.Name]) then return end
     if kind=="al" and not finite(args.Fraction) then return end
-    if not net.isHost() then return not scripted(u) and fresh(u) and u.CombatPose.bb==true and sameStage(u,u.CombatPose) end
+    if not authority() then return not scripted(u) and fresh(u) and u.CombatPose.bb==true and sameStage(u,u.CombatPose) end
     local m = frame(u,"bossBody")
     if not m then return end
     if kind=="fx" then m.fxn = args.Name
@@ -685,7 +692,7 @@ local WAY = {"MoveAnimation","MoveDumbFireWeapons","EndMoveDumbFireWeapons","IsR
 function C.lead(u,data)
     if type(u)~="table" or type(data)~="table" or u.IsBoss or not data.WeaponName then return end
     local rush = type(data.MoveDumbFireWeapons)=="table" and data.MoveAnimation and true or false
-    if net.isHost() then
+    if authority() then
         u.Charge = rush and active(u) and {name=data.WeaponName,anim=data.MoveAnimation} or nil
         if not active(u) or not (data.PreMoveAnimation or data.PreMoveFx) then return end
         local m = frame(u,"lead")
@@ -748,7 +755,7 @@ C.acts = {}
 
 -- Friend: is this boss told what to do by the host right now?
 function C.bossFollows(u)
-    return type(u)=="table" and not net.isHost() and u.IsBoss and config.HostAttacks~=false and active(u) and fresh(u)
+    return type(u)=="table" and not authority() and u.IsBoss and config.HostAttacks~=false and active(u) and fresh(u)
         and u.CombatPose.bb==true and awake(u) and not u.InTransition and sameStage(u,u.CombatPose) or false
 end
 
@@ -787,7 +794,7 @@ end
 -- Returns true when this copy's own is left out, because the host's is shown.
 function C.setOff(u,name)
     if type(u)~="table" or not u.IsBoss or type(name)~="string" or C.ordered() then return end
-    if net.isHost() then
+    if authority() then
         if config.HostAttacks==false or not active(u) or not awake(u) or u.InTransition or not byAttack(u,name) then return end
         local m = frame(u,"act")
         if m then m.act,m.aw="DumbFireAttack",name net.sendEvent(m) end
@@ -797,7 +804,7 @@ function C.setOff(u,name)
 end
 
 function C.act(name,u,data,kind)
-    if not ACTS[name] or not net.isHost() or type(data)~="table" or not data.WeaponName or not active(u) then return end
+    if not ACTS[name] or not authority() or type(data)~="table" or not data.WeaponName or not active(u) then return end
     local co = here()
     if u.IsBoss then
         if name~="HandleEnemyTeleportation" or config.HostAttacks==false or not awake(u) or u.InTransition then return end
@@ -931,7 +938,7 @@ COVERED = UNSEEN
 
 -- Friend: the attack this world's copy of u starts by itself. data is that attack's own table.
 function C.quiet(u,data)
-    if net.isHost() or type(data)~="table" or data==u or data.MPQuiet or data.MPOrdered or not active(u) or not fresh(u) then return end
+    if authority() or type(data)~="table" or data==u or data.MPQuiet or data.MPOrdered or not active(u) or not fresh(u) then return end
     if not C.hostFires(u,data) then return end
     data.MPQuiet = true
     for _,key in ipairs(UNSEEN) do data[key]=nil end
@@ -1017,7 +1024,7 @@ local function maw(u) return type(u)=="table" and u.Name=="Charybdis" and config
     and MP_Sync.route.runId and net.isActive() and MP_Sync.room.key and true or false end
 local spitFx = "CharybdisSpitFireFx"
 local function mawShot(u,data)
-    if not net.isHost() then return MP_Sync.hostInRoom() end
+    if not authority() then return MP_Sync.hostInRoom() end
     if not data.MPMaw then
         local ok,id = pcall(MP_Guard.choose,u,data,data.TargetId)
         data.MPMaw = ok and id or data.TargetId
@@ -1031,7 +1038,7 @@ local function mawShot(u,data)
     return shown
 end
 function C.receiveMaw(from,m)
-    if from~=1 or net.isHost() or m.rk~=MP_Sync.room.key then return end
+    if from~=leader() or authority() or m.rk~=MP_Sync.room.key then return end
     local u
     for _,x in pairs(ActiveEnemies or {}) do if type(x)=="table" and x.Name=="Charybdis" and not x.IsDead then u=x end end
     if not u then return end
@@ -1058,11 +1065,11 @@ end
 function C.shot(u, data, projectile)
     if maw(u) and data and type(data.ProjectileName)=="string" and data.ProjectileName:match("^CharybdisRangedTransport") then return mawShot(u,data) end
     -- This copy's own wind-up wasn't shown: its shot never comes either.
-    if data and data.MPQuiet and not net.isHost() then return true end
+    if data and data.MPQuiet and not authority() then return true end
     -- Gust is a concurrent stage weapon, independent of the main attack.
     if u and u.Name=="TyphonHead" and data and data.WeaponName=="TyphonHeadGust"
         and data.ProjectileName=="TyphonHeadGust" and active(u) then
-        if not net.isHost() then return fresh(u) or (u.GustUntil or 0)>now() end
+        if not authority() then return fresh(u) or (u.GustUntil or 0)>now() end
         local m=frame(u,"gust")
         if m then net.sendEvent(m) end
         return false
@@ -1073,19 +1080,19 @@ function C.shot(u, data, projectile)
     -- boundary. With a recent host stream, only replay its ordered pulses.
     if u and u.IsBoss and u.Name=="Polyphemus" and data
         and data.WeaponName=="PolyphemusLeapKnockback" and C.direct(data,projectile)
-        and not net.isHost() and u.RemoteAttack and fresh(u)
+        and not authority() and u.RemoteAttack and fresh(u)
         and (active(u) or (u.InTransition and u.MPReg==MP_Sync.room.key
             and MP_Sync.route.runId and net.isActive() and config.SharedCombat~=false)) then
         return true
     end
     if not active(u) or not C.direct(data,projectile) then return false end
-    if not net.isHost() and u.IsBoss and here() and performing[here()]=="dumb" and fresh(u) then return true end
+    if not authority() and u.IsBoss and here() and performing[here()]=="dumb" and fresh(u) then return true end
     -- The local delayed cast can finish after the host has stopped sending
     -- poses at defeat. Allow native recovery after a bounded grace period.
     if u.IsBoss and u.Name=="Prometheus" and data.ProjectileName=="PrometheusFirePillarForward"
-        and not net.isHost() and u.RemoteAttack and u.CombatHostAt
+        and not authority() and u.RemoteAttack and u.CombatHostAt
         and (fresh(u) or (u.Health==1 and now()-u.CombatHostAt<8)) then return true end
-    if not net.isHost() and fresh(u) then
+    if not authority() and fresh(u) then
         -- A guest can still be winding up a spray while the host has
         -- advanced to grenades. Don't add another volley to the replay.
         if u.IsBoss and u.WarnWeapon and u.RemoteAttack and u.CombatPose.w~=data.WeaponName
@@ -1094,7 +1101,7 @@ function C.shot(u, data, projectile)
     end
     -- It goes for a player who can't be seen here: the host's shot comes all the
     -- same, and this copy's went along with it.
-    if data.MPUnseen and data.MPOrdered and not net.isHost() and not data.PostAttackKillSelf and data.FireFunctionName~="SelfDestruct" then return true end
+    if data.MPUnseen and data.MPOrdered and not authority() and not data.PostAttackKillSelf and data.FireFunctionName~="SelfDestruct" then return true end
     local slot = targetSlot(data.TargetId)
     local marker
     local p = ProjectileData[data.ProjectileName] or {}
@@ -1115,7 +1122,7 @@ function C.shot(u, data, projectile)
     local free = not ground and (data.FireProjectileNoDestination or data.MPSlot)
         and not data.FireProjectileTowardTarget and not data.FireProjectileTowardSelf
     if (ground and not marker) or (not slot and not marker and not free) then return false end
-    if not net.isHost() then
+    if not authority() then
         if data.MPOrdered then
             if not data.PostAttackKillSelf and data.FireFunctionName~="SelfDestruct" then return true end
             -- It blows itself up with this one, and is gone before the host's
@@ -1226,7 +1233,7 @@ function C.release(u)
 end
 
 function C.walks(args)
-    if type(args)~="table" or not args.Id or net.isHost() then return false end
+    if type(args)~="table" or not args.Id or authority() then return false end
     local u=ActiveEnemies and ActiveEnemies[args.Id]
     if not u or not u.MPStill or u.IsBoss or not active(u) or not fresh(u) then return false end
     u.MPWalk,u.MPWalkAt=args,now()
@@ -1372,7 +1379,7 @@ end
 C.stageKey=stageKey
 function C.ready(from,m)
     local r=MP_Sync.room
-    if not net.isHost() or m.rk~=r.key or not net.players[from] or from==1
+    if not authority() or m.rk~=r.key or not net.players[from] or from==leader()
         or type(m.key)~="string" or type(m.stage)~="string" or #m.stage>96 then return end
     local u=r.combatUnits and r.combatUnits[m.key]
     if not u or not u.IsBoss then return end
@@ -1405,17 +1412,17 @@ function C.awaitStage(u)
     local co,main=coroutine.running()
     if not co or main or not wait then return end
     local k=stageKey(u)
-    if (net.isHost() and u.Checkpoint and u.Checkpoint.stage==k and u.Checkpoint.open) or u.PacedStage==k then return end
+    if (authority() and u.Checkpoint and u.Checkpoint.stage==k and u.Checkpoint.open) or u.PacedStage==k then return end
     u.PacedStage=k
     -- First-time dialogue can last several seconds longer on a guest.
     local deadline=now()+(u.AIStageActive==1 and 8 or 2.5)
-    if not net.isHost() then
+    if not authority() then
         -- The independent guest AI may get through the intro first.
         -- C.tick still announces readiness while this coroutine waits.
         while active(u) and stageKey(u)==k and now()<deadline do
             if fresh(u) and sameStage(u,u.CombatPose) and u.WarnWeapon
                 and u.WarnAI==u.AIStageActive and u.WarnPhase==u.CurrentPhase then return end
-            local host=MP_Sync.remote[1]
+            local host=MP_Sync.remote[leader()]
             if not host or now()-(host.t or 0)>1 then return end
             wait(0.05,u.AIThreadName)
         end
@@ -1427,7 +1434,7 @@ function C.awaitStage(u)
             -- Someone who fell or stayed in the Crossroads never gets here.
             local r=MP_Sync.remote[slot]
             local away=r and (r.dead or r.dn or r.ir==false)
-            if slot~=1 and not away and (not u.StagePeers or u.StagePeers[slot]~=k) then ready=false break end
+            if slot~=(net.mySlot or 1) and (not MP_Sync.groupContains or MP_Sync.groupContains(slot)) and not away and (not u.StagePeers or u.StagePeers[slot]~=k) then ready=false break end
         end
         if ready then return end
         wait(0.05,u.AIThreadName)
@@ -1457,7 +1464,7 @@ end
 -- Returns true when this game's own warning is left out.
 function C.gustWarns(u)
     if type(u)~="table" or u.Name~="TyphonHead" or not active(u) then return end
-    if not net.isHost() then return MP_Sync.hostInRoom() end
+    if not authority() then return MP_Sync.hostInRoom() end
     local m=frame(u,"gust")
     if m then m.warn=true net.sendEvent(m) end
 end
@@ -1472,14 +1479,14 @@ function C.early()
         elseif u and awake(u) and not u.InTransition then
             room.early[key]=nil
             e.m.held = age
-            C.receive(1,e.m)
+            C.receive(leader(),e.m)
         end
     end
 end
 
 function C.receive(from,m,resuming)
     local room = MP_Sync.room
-    if from ~= 1 or net.isHost() or m.rk ~= room.key or not room.combatUnits then return end
+    if from ~= leader() or authority() or m.rk ~= room.key or not room.combatUnits then return end
     if not (finite(m.seq) and finite(m.attack) and finite(m.x) and finite(m.y) and finite(m.a)) then return end
     local u = m.sk and room.byKey[m.sk] or room.combatUnits[m.key]
     if m.e=="wind" and not m.boss and not m.held and (not u or u and not u.IsBoss and (not awake(u) or u.InTransition)) then
@@ -1647,7 +1654,7 @@ end
 -- Friends' screens: every frame a little, instead of in the steps of the mod's own clock.
 function C.glide()
     local room=MP_Sync.room
-    if net.isHost() or not net.isActive() or not room.combatUnits then return end
+    if authority() or not net.isActive() or not room.combatUnits then return end
     -- as strong per second whatever the picture rate (0.27 at sixty a second)
     local t=now()
     local beat=math.max(0.05,math.min(3,(t-(C.glided or t-1/60))*60))
@@ -1669,7 +1676,7 @@ function C.tick()
     local t = now()
     for _,u in pairs(room.combatUnits) do
         if u.MPHelper and u.MPStill and not active(u) then C.release(u) end
-        if net.isHost() and not u.MPHelper and active(u) and awake(u) and t>=(u.NextGuestWake or 0) then
+        if authority() and not u.MPHelper and active(u) and awake(u) and t>=(u.NextGuestWake or 0) then
             u.NextGuestWake=t+0.1
             MP_Guard.wakeForGuest(u)
         end
@@ -1684,8 +1691,8 @@ function C.tick()
                 MP_Sync.applyPhase(m)
             end
         end
-        if u.IsBoss and net.isHost() and active(u) and awake(u) then MP_Sync.checkBoss(u,stageKey(u),t) end
-        if u.IsBoss and not net.isHost() and active(u) and awake(u) and config.ShareBossPhases then
+        if u.IsBoss and authority() and active(u) and awake(u) then MP_Sync.checkBoss(u,stageKey(u),t) end
+        if u.IsBoss and not authority() and active(u) and awake(u) and config.ShareBossPhases then
             local k=stageKey(u)
             if k~=u.AnnouncedStage or t>=(u.StageRepeat or 0) then
                 u.AnnouncedStage,u.StageRepeat=k,t+1.5
@@ -1693,17 +1700,17 @@ function C.tick()
             end
         end
         local q=u.NextWind
-        if q and (t-q.time>0.8 or net.isHost() or u.IsDead) then
+        if q and (t-q.time>0.8 or authority() or u.IsDead) then
             u.NextWind=nil
         elseif q and sameStage(u,q.wind) and active(u) then
             u.NextWind=nil
-            C.receive(1,q.wind,true)
+            C.receive(leader(),q.wind,true)
             for _,shot in ipairs(q.shots) do
-                if t-shot.time<0.22 then C.receive(1,shot.event,true) end
+                if t-shot.time<0.22 then C.receive(leader(),shot.event,true) end
             end
         end
         if active(u) and awake(u) then
-            if net.isHost() and t >= (u.NextFrame or 0) then
+            if authority() and t >= (u.NextFrame or 0) then
                 u.NextFrame = t + (u.IsBoss and 0.065 or 0.095)
                 local m = frame(u,"pose")
                 if m then
@@ -1711,7 +1718,7 @@ function C.tick()
                     m.hid=C.hidden(u)
                     net.sendState(m)
                 end
-            elseif not net.isHost() and fresh(u) and sameStage(u,u.CombatPose) then
+            elseif not authority() and fresh(u) and sameStage(u,u.CombatPose) then
                 if t-(C.glided or -1)>0.1 then place(u,u.CombatPose,false) end
             elseif u.MPStill then
                 C.release(u)

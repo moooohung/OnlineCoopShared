@@ -5,7 +5,7 @@ schemaVersion = "0.0.1"
 [package]
 namespace = "hades2truecoop"
 name = "OnlineCoopShared"
-versionNumber = "0.9.40"
+versionNumber = "0.9.41"
 description = "Play Hades II with 2 to 4 players over private Steam lobbies and invites. Shared rooms, enemies and bosses, door voting, revive tokens. Experimental."
 # You must include a source code repository link. Your mod may be taken down if you do not and there are security concerns or issues with it.
 websiteUrl = "https://github.com/hades2trucoop/OnlineCoopShared"

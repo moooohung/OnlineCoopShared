@@ -51,6 +51,15 @@ end
 frame() assert(ui.buttons["Host game"] and ui.buttons["Join game"])
 assert(ui.buttons["Host private Steam lobby"] and ui.buttons["Listen for Steam invites"],"no Steam buttons")
 assert(env.config.RouteVote==true)
+assert(env.config.FollowHostRoute == true and env.config.IndependentDoorRewards == true)
+assert(env.config.ReviveOnBoon == true and env.config.ShopTrade == true)
+for _, item in ipairs({{"Independent door rewards / split rooms", "IndependentDoorRewards"}, {"Revive instead of a boon", "ReviveOnBoon"}, {"Shop trade", "ShopTrade"}}) do
+    ui.press=item[1] frame() assert(env.config[item[2]] == false)
+    ui.press=item[1] frame() assert(env.config[item[2]] == true)
+end
+ui.press="Language: auto" frame() assert(env.config.Language=="ko" and env.MP_Texts.language()=="ko")
+ui.press="Language: ko" frame() assert(env.config.Language=="en")
+ui.press="Language: en" frame() assert(env.config.Language=="auto")
 ui.press="Host: vote on the next door" frame() assert(env.config.RouteVote==false)
 ui.press="Host: vote on the next door" frame() assert(env.config.RouteVote==true)
 ui.press="Host game" frame() frame()

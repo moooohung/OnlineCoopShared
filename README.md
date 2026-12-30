@@ -46,6 +46,10 @@ Only play with people you trust. For Direct IP / LAN, the host's UDP port 27777 
 The common ones are in the `Online Co-op` menu. All of them are in the mod's config file (`Config editor` in r2modman), for example:
 
 - `RouteVote`, `RouteVoteRule`: vote on doors, and how a vote is decided
+- `IndependentDoorRewards`: on by default for each player's own door reward and separate optional rooms; turn off for the original voting mode.
+- `ReviveOnBoon`: on by default to sacrifice a boon to revive a fallen friend.
+- `ShopTrade`: on by default for shop trades. Both players must enable it.
+- `Language`: `auto` follows the game's language, `ko` selects Korean text, and `en` selects English. Use the game's Korean language for the Korean font assets. The Hell2Modding overlay stays in English because its Lua API does not expose font atlas loading; native game panels use localized text.
 - `ScaleEnemyHealth`, `EnemyHealthPerExtraPlayer`: enemy health for bigger parties
 - `ReviveTokens`, `ReviveTokenCost`: revive tokens and their price
 - `ShowOtherShots`, `PlayerOpacity`, `ShowHud`: what you see of the others
@@ -54,6 +58,9 @@ The common ones are in the `Online Co-op` menu. All of them are in the mod's con
 ## Good to know
 
 - Finish or give up a shared run before you disable or remove the mod.
+- The independent-route option is intended for regular F/G/I/P/Q combat, shop and story rooms. Special regions (including Ephyra, Fields of Mourning and ships), bosses, trials, and incompatible reunion choices retain the shared route.
+- A shop trade can be proposed once per shop visit; in the shop use Special Interact (when no gift menu is available) or Up + Special Interact, or choose Open shop trade in the overlay. The recipient may accept from another room when safe. Persistent transferable god boons, gold and Life are supported; limited-use or one-shot boons are excluded. Once payment has been sent, reconnect to the same run and counterpart to finish a pending trade rather than retrying the debit. A permanent disconnection or an unconfirmed engine mutation cannot be safely resolved automatically without risking duplication.
+- Boon revivals also wait for a confirmed result after a disconnect. A permanently missing player may leave that reward choice pending; do not assume a timeout means the revive failed.
 - Do not use it together with other co-op mods, such as OnlineCoop or OnlineCoopReloaded.
 - Chaos Trials: every player must have unlocked the Trial in their own save. Random Trials roll equipment separately and use the host's vows.
 - Small visual differences between players can happen, and a slow connection shows friends' attacks later.

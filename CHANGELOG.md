@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.41]
+
+Update the whole party together to protocol 628.
+
+- Independent door rewards (on by default), including separation and reunion for regular combat and optional rooms. Special rooms retain the shared route.
+- Boon revival and shop trading (on by default), with replay protection and pending recovery after a disconnect.
+- Korean native game UI, with English fallback for the overlay.
+- The original route voting, token revival, and gifting remain available by default.
+
 ## [0.9.40]
 
 Update the whole party together. Back up your saves first.

@@ -153,7 +153,7 @@ function G.close()
 	MP_Panel.close(menu.panel)
 	menu = nil
 end
-function G.isOpen() return menu ~= nil end
+function G.isOpen() return menu ~= nil or (MP_Trade and MP_Trade.isOpen()) or false end
 
 function G.paint(list)
 	MP_Panel.close(menu.panel)
@@ -163,7 +163,7 @@ function G.paint(list)
 	for i, slot in ipairs(list) do
 		local dy, on = 64 - h / 2 + (i - 0.5) * 50, slot == menu.slot
 		p.rect(0, dy, 652, 44, on and { 0.055, 0.29, 0.26, 1 } or { 0.014, 0.031, 0.054, 1 }, 0.96)
-		p.text(-306, dy - 1, MP_Party.shortName(net.players[slot].name), 18, on and MP_Panel.mint or MP_Panel.gold, "Left")
+		p.text(-306, dy - 1, MP_Party.shortName(net.players[slot].name), 18, on and MP_Panel.mint or MP_Panel.gold, "Left", true)
 		p.text(306, dy - 1, math.floor(S().remote[slot].gd or 0) .. " {!Icons.Currency}", 16, nil, "Right")
 	end
 	local n, have = G.amount(), gold()
@@ -181,7 +181,9 @@ function G.paint(list)
 	if #list > 1 then parts[#parts + 1] = "{SI}  Next" end
 	if have > 0 then parts[#parts + 1] = "{G}  Give " .. n .. " gold" end
 	if MP_Party.tokens() > 0 then parts[#parts + 1] = "{I}  Give token" end
-	parts[#parts + 1] = "{A3}  Close"
+	if MP_Trade and MP_Trade.overlayAvailable then parts[#parts + 1] = "{SI} + Up  Trade" end
+    parts[#parts + 1] = "{A3}  Close"
+	if MP_Texts then for i, part in ipairs(parts) do parts[i] = MP_Texts.t(part) end end
 	p.text(0, h / 2 - 28, table.concat(parts, "      "), 15, MP_Panel.mint)
 end
 
@@ -209,6 +211,18 @@ function G.tick()
 	local next_, give, token, back = MP_Panel.pressed("gift", "SpecialInteract"), MP_Panel.pressed("gift", "Gift"), MP_Panel.pressed("gift", "Use"), MP_Panel.pressed("gift", "Attack3")
 	local list = not MP_Party.down and G.inShop() and not next(ActiveScreens or {}) and G.friends() or {}
 	G.offer = #list > 0
+	if MP_Trade then
+		local was = MP_Trade.isOpen()
+		S().guard("tradeTick", MP_Trade.tick)
+		if was or MP_Trade.isOpen() then G.close() return end
+		if next_ and MP_Trade.overlayAvailable then
+			local ok, up = pcall(IsControlDown, { Name = "Up" })
+			if not G.offer or (ok and up == true) then
+				S().guard("openTrade", MP_Trade.open)
+				if MP_Trade.isOpen() then return end
+			end
+		end
+	end
 	S().guard("whyNoTrade", G.explain, t)
 	if not G.offer then G.close() return end
 	if not menu then
@@ -245,7 +259,7 @@ function G.tick()
 	if next_ or at == 0 then menu.slot = list[at % #list + 1] G.redraw = true end
 	if give and gold() > 0 then G.give(menu.slot, "gold") G.redraw = true end
 	if token and MP_Party.tokens() > 0 then G.give(menu.slot, "token") G.redraw = true end
-	local key = gold() .. "/" .. MP_Party.tokens() .. "/" .. G.amount()
+	local key = gold() .. "/" .. MP_Party.tokens() .. "/" .. G.amount() .. "/" .. tostring(MP_Trade and MP_Trade.overlayAvailable) .. "/" .. (MP_Texts and MP_Texts.language() or "en")
 	for _, slot in ipairs(list) do key = key .. "/" .. slot .. ":" .. tostring(S().remote[slot].gd) end
 	if G.redraw or key ~= menu.key then
 		G.redraw, menu.key = nil, key

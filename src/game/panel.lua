@@ -19,9 +19,10 @@ function Panel.open(x, y, w, h, title, group)
 		SetAlpha({ Id = id, Fraction = alpha or 1 })
 		return id
 	end
-	function p.text(dx, dy, value, size, color, align)
+	function p.text(dx, dy, value, size, color, align, raw)
+        if MP_Texts and not raw then value = MP_Texts.t(value) end
 		local id = node("BlankObstacle", dx, dy)
-		CreateTextBox({ Id = id, Text = value, Font = "P22UndergroundSCMedium", FontSize = size or 15, TextSymbolScale = MP_Party.PROMPT_SCALE,
+		CreateTextBox({ Id = id, Text = value, Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", FontSize = size or 15, TextSymbolScale = MP_Party.PROMPT_SCALE,
 			Color = color or { 1, 1, 1, 1 }, Justification = align or "Center", OutlineColor = { 0.02, 0.04, 0.06, 1 }, OutlineThickness = 2,
 			ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 } })
 		MP_Party.addPrompt(id, value)

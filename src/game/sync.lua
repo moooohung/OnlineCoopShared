@@ -175,7 +175,8 @@ local function notify(text, key)
 				end
 				layer = "MP_Notice"
 			end
-			thread(InCombatText, hero.ObjectId, text, 2.5, { SkipFlash = true, FontSize = 22, OffsetY = -140 - line * 44, Group = layer })
+			text = MP_Texts and MP_Texts.t(text) or text
+            thread(InCombatText, hero.ObjectId, text, 2.5, { SkipFlash = true, FontSize = 22, OffsetY = -140 - line * 44, Group = layer })
 		end
 	end)
 end
@@ -313,6 +314,52 @@ local function hostOnRun(runId)
 	return hr.runId == runId and hr.start ~= nil and now() - (hr.start.at or 0) < 120
 end
 
+-- Independent routing is negotiated in the run announcement, not by a
+-- client's private setting. Special rooms keep the original route protocol.
+function Sync.independent()
+    local route = Net.isHost() and Sync.route or Sync.hostRoute
+    return Sync.route.runId and route.runId == Sync.route.runId and route.start and route.start.independent == true
+        and cfg().FollowHostRoute ~= false
+end
+
+function Sync.routeKind(name, reward)
+    if type(name) ~= "string" or not name:match("^[FGIPQ]_") then return "special" end
+    if reward == "Devotion" or reward == "TrialUpgrade" then return "special" end
+    if name:match("_Combat%d+$") or name:match("_Opening%d+$") then return "combat" end
+    if name:find("_Shop",1,true) or name:find("_Store",1,true) then return "shop" end
+    if name:find("_Story",1,true) then return "story" end
+    return "special"
+end
+
+function Sync.independentHere()
+    local room = CurrentRun and CurrentRun.CurrentRoom
+    return Sync.independent() and room and Sync.routeKind(room.Name) ~= "special"
+end
+
+function Sync.groupPlan(d)
+    return Sync.independent() and Sync.indPlans and Sync.indPlans[d or depth()] or nil
+end
+
+function Sync.groupContains(slot,d)
+    local p = Sync.groupPlan(d)
+    return not p or p.members:find(tostring(slot),1,true) ~= nil
+end
+
+function Sync.roomLeader(d)
+    local p = Sync.groupPlan(d)
+    if not p then return 1 end
+    if p.special and p.members:find("1",1,true) then return 1 end
+    if p.lead == me() or Net.players[p.lead] and not (Sync.remote[p.lead] and Sync.remote[p.lead].dead) then return p.lead end
+    for slot=1,(Net.MAX_PLAYERS or 4) do
+        if Sync.groupContains(slot,d) and (slot==me() or Net.players[slot]) then return slot end
+    end
+    return me() or 1
+end
+
+function Sync.isRoomLeader()
+    return (me() or (Net.isHost() and 1)) == Sync.roomLeader()
+end
+
 local function roomKeyFor(room)
 	return runTag() .. ":" .. tostring(depth()) .. ":" .. tostring(room and room.Name)
 end
@@ -325,6 +372,14 @@ end
 function Sync.partySize()
 	-- players who aren't on a shared route never fight the same enemies
 	if not Sync.route.runId then return 1 end
+    local plan = Sync.groupPlan(Sync.indGeneratingDepth)
+    if plan then
+        local n = 0
+        for slot=1,(Net.MAX_PLAYERS or 4) do
+            if plan.members:find(tostring(slot),1,true) and (slot==me() or Net.players[slot]) then n=n+1 end
+        end
+        return math.max(1,n)
+    end
 	local n = 1
 	local t = now()
 	-- while reconnecting nobody is heard from, so everyone counts as last heard
@@ -397,7 +452,7 @@ local function encounterSpec(enc)
 		s.pw = table.concat(names, ",")
 	end
 	s.cr, s.sm = hostInputs()
-    s.roster=math.max(1,math.min(4,Sync.route.start and Sync.partySize() or Net.count()))
+    s.roster=math.max(1,math.min(4,(Sync.route.start or Sync.indGeneratingDepth) and Sync.partySize() or Net.count()))
     s.scale=cfg().ScaleEnemyHealth~=false and 1+(cfg().EnemyHealthPerExtraPlayer or 0.75)*(s.roster-1) or 1
     s.extra=cfg().PartyPressure and (s.roster-1) or 0
 	return s
@@ -1142,7 +1197,7 @@ end
 
 -- Host: send what's behind its doors, or (only) behind the one door that changed.
 function Sync.sendDoors(only)
-	if not Net.isActive() or not Net.isHost() or not Sync.route.runId or not inRun() then return end
+	if not Net.isActive() or not Net.isHost() or not Sync.route.runId or not inRun() or Sync.independentHere() then return end
 	local d = depth()
 	local r = Sync.route
 	local rev=((r.doorsDone[d] or {}).rev or 0)+1
@@ -1182,7 +1237,7 @@ end
 
 -- The host's doors in the room at depth d.
 local function hostDoors(d)
-	if not following() or type(Sync.hostRoute.doors) ~= "table" then return nil end
+	if Sync.independentHere() or not following() or type(Sync.hostRoute.doors) ~= "table" then return nil end
 	local set = Sync.hostRoute.doors[d]
 	return type(set) == "table" and set or nil
 end
@@ -1383,7 +1438,7 @@ end
 -- Are the host's doors for this room (depth d) still to come? Only while the
 -- host is in it, playing this run, and hasn't sent them.
 local function hostDoorsDue(d)
-	if not following() then return false end
+	if Sync.independentHere() or not following() then return false end
 	local here = CurrentRun and CurrentRun.CurrentRoom
 	local done = type(Sync.hostRoute.doorsDone) == "table" and Sync.hostRoute.doorsDone[d] or nil
 	if done and here and done.rn == here.Name then return false end
@@ -1624,7 +1679,14 @@ end
 -- room whatever its own door shows, so a reroll here would be spent for
 -- nothing. It isn't spent.
 function Sync.rerollBlocked(target)
-	if not following() or not inRun() or not isOffered(target) then return false end
+	if Sync.independentHere() then
+        if Sync.indPick and Sync.indPick.ref==CurrentRun.CurrentRoom and Sync.indPick.d==depth() and isOffered(target) then
+            notify("Door selected - waiting for the party","independent")
+            return true
+        end
+        return false
+    end
+    if not following() or not inRun() or not isOffered(target) then return false end
 	-- one AttemptReroll would make (InteractLogic.lua:1353-1363)
 	if not target.CanBeRerolled or target.RerollFunctionName == nil or (tonumber(CurrentRun.NumRerolls) or 0) <= 0 then
 		return false
@@ -1844,7 +1906,7 @@ function Sync.shareSpots(batch, key, id)
 	if not Sync.route.runId or cfg().SharedCombat == false or not Net.isActive() then return end
 	-- Friends wait for this one, so it is always told, also when its setup has
 	-- not begun yet or it is a whole group.
-	if key and id ~= nil and Net.isHost() and Sync.room.key then
+	if key and id ~= nil and Sync.isRoomLeader() and Sync.room.key then
 		local told
 		for _, u in ipairs(batch or {}) do
 			if u.MPSpawnKey == key and roomOf(u) and not u.IsDead then told = true end
@@ -1858,7 +1920,7 @@ function Sync.shareSpots(batch, key, id)
 	for _, u in ipairs(batch or {}) do
 		local room = u.MPSpawnKey and roomOf(u)
 		if room and room.key and not u.IsDead then
-			if Net.isHost() then
+			if Sync.isRoomLeader() then
 				local p = GetLocation({ Id = u.ObjectId })
 				if p and p.X then
 					Net.sendEvent({ e = "spot", rk = room.key, k = u.MPSpawnKey, n = u.Name, x = math.floor(p.X + 0.5), y = math.floor(p.Y + 0.5),
@@ -1873,21 +1935,26 @@ function Sync.shareSpots(batch, key, id)
 end
 function Sync.receiveSpot(from, m)
 	local room = Sync.room
-	if from ~= 1 or Net.isHost() or type(m.rk) ~= "string" or type(m.k) ~= "string" or #m.k > 120 or type(m.n) ~= "string"
+	if type(m.rk) ~= "string" or type(m.k) ~= "string" or #m.k > 120 or type(m.n) ~= "string"
 		or type(m.x) ~= "number" or type(m.y) ~= "number" or not (math.abs(m.x) < 100000 and math.abs(m.y) < 100000) then return end
 	-- the host is often in the next room first
-	if not Sync.spots[m.rk] then
+	local plannedDepth=tonumber(m.rk:match("^[^:]+:(%d+):"))
+    local plan=plannedDepth and Sync.groupPlan(plannedDepth)
+    local expected=plan and Sync.roomLeader(plannedDepth) or Sync.roomLeader()
+    if from~=expected or from==me() then return end
+    if not Sync.spots[m.rk] then
 		table.insert(Sync.spotRooms, m.rk)
 		if #Sync.spotRooms > 3 then Sync.spots[table.remove(Sync.spotRooms, 1)] = nil end
 		Sync.spots[m.rk] = {}
 	end
 	Sync.spots[m.rk][m.k] = { x = m.x, y = m.y, n = m.n, p = type(m.p) == "number" and m.p or nil }
 	if m.rk ~= room.key then return end
+    if from~=Sync.roomLeader() or Sync.isRoomLeader() then return end
 	local u = room.byKey[m.k]
 	if u and u.Name == m.n and alive(u) and not u.ActivationFinished then toSpot(u, m) end
 end
 function Sync.hostSpot(key)
-	local mine = not Net.isHost() and Sync.room.key and Sync.spots[Sync.room.key]
+	local mine = not Sync.isRoomLeader() and Sync.room.key and Sync.spots[Sync.room.key]
 	local s = mine and mine[key]
 	if not s or not s.p then return nil end
 	local p = GetLocation({ Id = s.p })
@@ -1895,8 +1962,8 @@ function Sync.hostSpot(key)
 end
 -- Friend: is the host in this very room, and heard from?
 function Sync.hostInRoom()
-	local h = Sync.remote[1]
-	return not Net.isHost() and h and h.ir and h.fr == runTag() and h.dp == depth() and h.m == currentMap() and now() - (h.t or 0) < 1 or false
+	local h = Sync.remote[Sync.roomLeader()]
+	return not Sync.isRoomLeader() and h and h.ir and h.fr == runTag() and h.dp == depth() and h.m == currentMap() and now() - (h.t or 0) < 1 or false
 end
 -- Only waits on the actual loading coroutine can keep the screen black.
 -- Parallel spawn threads still need the complete host wave timing.
@@ -1922,8 +1989,8 @@ end
 Sync.preSpawns = setmetatable({}, { __mode = "k" })
 function Sync.awaitSpot(key, enc)
 	local co, main = coroutine.running()
-	if not co or main or Net.isHost() or not Net.isActive() or not Sync.route.runId or cfg().SharedCombat == false then return end
-	local room, host, until_ = Sync.room, Sync.remote[1], now() + Sync.SPOT_WAIT
+	if not co or main or Sync.isRoomLeader() or not Net.isActive() or not Sync.route.runId or cfg().SharedCombat == false then return end
+	local room, host, until_ = Sync.room, Sync.remote[Sync.roomLeader()], now() + Sync.SPOT_WAIT
 	if not host or not host.ir or host.fr ~= runTag() or host.dp ~= depth() or host.m ~= currentMap() or now() - (host.t or 0) > 1 then return end
 	-- The host is on this wave already: its next one isn't out before he says so.
 	-- An enemy that came by this game's shorter wait stood here alone for seconds.
@@ -1967,7 +2034,7 @@ function Sync.keepWavePace(encounter)
 end
 local wavesAt = 0
 function Sync.wavePace()
-	if Net.isHost() or type(SetThreadWait) ~= "function" or now() < wavesAt or cfg().SharedCombat == false then return end
+	if Sync.isRoomLeader() or type(SetThreadWait) ~= "function" or now() < wavesAt or cfg().SharedCombat == false then return end
 	wavesAt = now() + 0.1
 	local spots = Sync.room.key and Sync.spots[Sync.room.key]
 	if not spots or not inRun() or CurrentRun.CurrentRoom.Leaving then return end
@@ -2290,7 +2357,7 @@ function Sync.beforeLocalKill(victim, triggerArgs)
 	-- itself with: the host says so, and a copy still there then goes too.)
 	local own = type(triggerArgs) == "table" and triggerArgs.AttackerTable == victim
 	if type(triggerArgs) ~= "table" or own or (not triggerArgs.Killed and triggerArgs.AttackerTable == nil) then
-		if Net.isHost() and (victim.MPSpawnKey or victim.CombatKey) and not victim.IsBoss and victim.ActivationFinished then
+		if Sync.isRoomLeader() and (victim.MPSpawnKey or victim.CombatKey) and not victim.IsBoss and victim.ActivationFinished then
 			local a = type(triggerArgs) == "table" and triggerArgs or {}
 			-- (one that stood here all along has only the second name: Polyphemus'
 			-- sheep left the arena, but stood at its edge for a friend)
@@ -2313,7 +2380,7 @@ end
 Sync.ENDED_WAIT = 0.5
 function Sync.receiveEnded(from, m)
 	local room = Sync.room
-	if from ~= 1 or Net.isHost() or m.rk ~= room.key or not Sync.route.runId or cfg().ShareEnemyDamage == false
+	if from ~= Sync.roomLeader() or Sync.isRoomLeader() or m.rk ~= room.key or not Sync.route.runId or cfg().ShareEnemyDamage == false
 		or type(m.sk) ~= "string" then return end
 	local function find() return room.byKey[m.sk] or room.combatUnits and room.combatUnits[m.sk] end
 	local u = find()
@@ -2683,7 +2750,7 @@ function Sync.hatched(room, unit)
 	if not HATCH[unit.Name] or unit.SpawnedById == nil or not Sync.route.runId or cfg().SharedCombat == false then return end
 	local p = GetLocation({ Id = unit.ObjectId })
 	if not p or not p.X then return end
-	if Net.isHost() then
+	if Sync.isRoomLeader() then
 		room.hatchN = (room.hatchN or 0) + 1
 		local k = "hatch." .. room.hatchN
 		setSpawnKey(room, unit, k)
@@ -2697,7 +2764,7 @@ end
 
 function Sync.receiveHatch(from, m)
 	local room = Sync.room
-	if from ~= 1 or Net.isHost() or m.rk ~= room.key or not Sync.route.runId or cfg().SharedCombat == false or not HATCH[m.n]
+	if from ~= Sync.roomLeader() or Sync.isRoomLeader() or m.rk ~= room.key or not Sync.route.runId or cfg().SharedCombat == false or not HATCH[m.n]
 		or type(m.k) ~= "string" or not m.k:match("^hatch%.%d+$") or room.byKey[m.k] or room.done[m.k] or type(m.x) ~= "number" or type(m.y) ~= "number"
 		or not (math.abs(m.x) < 100000 and math.abs(m.y) < 100000) then return end
 	room.hatches = room.hatches or {}
@@ -2713,7 +2780,7 @@ end
 
 function Sync.tickHatch()
 	local room, t = Sync.room, now()
-	if Net.isHost() or not Sync.route.runId or not room.key or not inRun() then return end
+	if Sync.isRoomLeader() or not Sync.route.runId or not room.key or not inRun() then return end
 	local over = room.wonSent or (room.ref and room.ref.Encounter and room.ref.Encounter.Completed)
 	for i = #(room.hatches or {}), 1, -1 do
 		local h = room.hatches[i]
@@ -2734,7 +2801,7 @@ function Sync.tickHatch()
 		if t - x.t > Sync.HATCH_WAIT * 2 then
 			table.remove(room.hatched, i)
 			-- only while the host is in this room and would have told of it
-			if alive(x.u) and not x.u.MPLid and Sync.ghosts[1] then
+			if alive(x.u) and not x.u.MPLid and Sync.ghosts[Sync.roomLeader()] then
 				Sync.vanish(x.u)
 			end
 		end
@@ -2792,7 +2859,8 @@ applyEnemyMsg = function(from, msg, replay)
 		bufferMsg(from, msg)
 		return
 	end
-	if msg.n=="CharybdisTentacle" and room.ref and room.ref.Name=="O_MiniBoss01" and not room.tentaclesReady then
+	if not Sync.groupContains(from) then return end
+    if msg.n=="CharybdisTentacle" and room.ref and room.ref.Name=="O_MiniBoss01" and not room.tentaclesReady then
         room.tentacleHits=room.tentacleHits or {}
         if #room.tentacleHits<512 then table.insert(room.tentacleHits,{from,msg}) end
         return
@@ -3151,8 +3219,8 @@ function Sync.offerRiftSkip(room)
 	AttachLua({ Id = id, Table = door })
 	pcall(UseableOn, { Id = id })
 	pcall(CreateTextBox, {
-		Id = id, Text = "Skip Asphodel", OffsetX = 0, OffsetY = -150, FontSize = 18,
-		Color = { 1, 1, 1, 1 }, Font = "P22UndergroundSCMedium", Justification = "Center",
+		Id = id, Text = MP_Texts and MP_Texts.t("Skip Asphodel") or "Skip Asphodel", OffsetX = 0, OffsetY = -150, FontSize = 18,
+		Color = { 1, 1, 1, 1 }, Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", Justification = "Center",
 		ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 }, ShadowBlur = 0,
 		OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 },
 	})
@@ -3220,7 +3288,7 @@ function Sync.missingFromRoom(d)
 	local t = now()
 	local map = currentMap()
 	for slot, r in pairs(Sync.remote) do
-		if Net.players[slot] and t - (r.t or 0) < 15 then
+		if Net.players[slot] and Sync.groupContains(slot,d) and t - (r.t or 0) < 15 then
 			if r.ir then
 				local dp = r.dp or 0
 				if not r.dead and not r.dn and r.fr == runTag() and (dp == d - 1 or (dp == d and (r.m ~= map or r.nr))) then
@@ -3253,7 +3321,7 @@ local function stillLoading(d)
 	local key = roomKeyFor(CurrentRun.CurrentRoom)
 	for slot, r in pairs(Sync.remote) do
 		-- positions aren't sent before the hero stands in the room: "inRoom" says who is ready
-		if Net.players[slot] and not r.dn and Sync.readyIn[slot] ~= key and t - (r.t or 0) < Sync.START_WAIT and r.ir and not r.dead and r.fr == runTag()
+		if Net.players[slot] and Sync.groupContains(slot,d) and not r.dn and Sync.readyIn[slot] ~= key and t - (r.t or 0) < Sync.START_WAIT and r.ir and not r.dead and r.fr == runTag()
 			and (r.dp == d - 1 or (r.dp == d and (r.m ~= map or r.nr))) then
 			names[#names + 1] = playerName(slot)
 		end
@@ -3302,7 +3370,7 @@ end
 function Sync.otherTalking()
     if not Net.isActive() or not Sync.route.runId or not inRun() then return false end
     for slot,r in pairs(Sync.remote) do
-        if r.talk and Net.players[slot] and r.ir and not r.dead and not r.dn and r.fr==runTag()
+        if r.talk and Net.players[slot] and Sync.groupContains(slot) and r.ir and not r.dead and not r.dn and r.fr==runTag()
             and r.dp==depth() and r.m==currentMap() and now()-(r.t or 0)<15 then return true end
     end
     return false
@@ -3445,6 +3513,7 @@ local function newRoute(runId)
 	Sync.route = { runId = runId, start = nil, exits = {}, seeds = {}, encs = {}, doors = {}, doorsDone = {}, flips = {},
 		sentClear = {}, wonKeys = {} }
 	Sync.mates = {}
+    Sync.indPlans, Sync.indRounds, Sync.indPick = {}, {}, nil
 end
 
 -- Client: what the host announces for run runId, starting with its first room.
@@ -3520,6 +3589,9 @@ function Sync.resendRoute(force)
 	local s = copyMsg(r.start)
 	s.again = true
 	Net.sendEvent(s)
+	for d,round in pairs(Sync.indRounds or {}) do
+        if d>=depth()-1 then for _,plan in ipairs(round.plans or {}) do Net.sendEvent(copyMsg(plan)) end end
+    end
 	local ds = {}
 	for d in pairs(r.exits) do ds[#ds + 1] = d end
 	table.sort(ds)
@@ -3568,7 +3640,7 @@ end
 -- peek: only asks, without counting toward the host's "use the door 3x".
 local blockedTries = { t = 0, n = 0 }
 function Sync.doorBlockReason(peek)
-	if not online() or not inRun() then return nil end
+	if not online() or not inRun() or Sync.independentHere() then return nil end
 	local d = depth()
 	if Net.isHost() then
 		if cfg().WaitForParty == false or not Sync.route.runId then return nil end
@@ -3800,6 +3872,11 @@ function Sync.onLeaveRoom(currentRun, door)
 	local d = depth()
 	leaving.t, leaving.d = now(), d
 	flushDamage(true)
+    local plan = Sync.groupPlan(d+1)
+    if plan and not plan.special and plan.room == (door and door.Room and door.Room.Name) then
+        if Sync.roomLeader(d+1) == me() and door.Room.Encounter then Sync.sendIndependentEncounter(plan,d,door.Room,door.Room.Encounter) end
+        return
+    end
 	if Net.isHost() and Sync.route.runId and Sync.route.exits[d] and Sync.route.exits[d].at0 and now() - Sync.route.exits[d].at0 < 30 then
 		-- announced as the door was used (Sync.announceExit), or a second door
 		-- while the first is still taking everyone out: the first counts
@@ -3807,7 +3884,7 @@ function Sync.onLeaveRoom(currentRun, door)
 		return
 	end
 	if Net.isHost() then
-		Sync.sendExit(currentRun, door, d)
+		Sync.sendExit(currentRun, door, d, plan and plan.special and true or nil)
 	elseif Sync.route.runId and cfg().FollowHostRoute ~= false and door then
 		local spec = exitFor(d)
 		if spec then guard("followExit", followExit, currentRun, door, spec, d) end
@@ -3849,7 +3926,7 @@ end
 -- how long the host holds back for the word to arrive.
 Sync.LEAD_MOST = 0.2
 function Sync.announceExit(door)
-	if not Net.isHost() or not Net.isActive() or Net.count() < 2 or not Sync.route.runId or not inRun() or type(door) ~= "table" then return nil end
+	if Sync.independentHere() or not Net.isHost() or not Net.isActive() or Net.count() < 2 or not Sync.route.runId or not inRun() or type(door) ~= "table" then return nil end
 	local room, d = CurrentRun.CurrentRoom, depth()
 	-- the same questions AttemptUseDoor asks (RoomLogic.lua:749-806); a door that
 	-- leads back gets its room only then
@@ -3871,7 +3948,20 @@ end
 -- this player is on the way out. (Waits: never call it through guard.)
 function Sync.awaitPlan(seed)
 	local L = Sync.leavingDoor
-	if not L or Net.isHost() or not online() or not Sync.route.runId or cfg().FollowHostRoute == false then return end
+	local plan = L and Sync.groupPlan(L.d+1)
+    if plan and not plan.special then
+        if Sync.roomLeader(L.d+1)==me() then return end
+        local co, main=coroutine.running()
+        if not co or main then return end
+        local t=now()
+        while Net.isActive() and Sync.roomLeader(L.d+1)~=me() and now()-t < (seed and 8 or Sync.ENC_WAIT) do
+            if seed and plan.seed or not seed and plan.encSpec then break end
+            wait(0.03)
+        end
+        if L.door and L.door.Room and plan.flip ~= nil then L.door.Room.Flipped = plan.flip end
+        return
+    end
+    if not L or Net.isHost() or not online() or not Sync.route.runId or cfg().FollowHostRoute == false then return end
 	local ex = exitFor(L.d)
 	if not ex or not ex.tg then return end
 	local co, main = coroutine.running()
@@ -3896,6 +3986,19 @@ end
 -- several encounters (MultipleEncountersData) rolls its own in every world.
 function Sync.chooseEncounter(base, currentRun, room, args, ...)
 	local L = Sync.leavingDoor
+    local plan = L and Sync.groupPlan(L.d+1)
+    if plan and not plan.special and L.door and L.door.Room==room and args==nil then
+        if Sync.roomLeader(L.d+1)~=me() and plan.encSpec then
+            local enc=guard("independentEncounter",Sync.hostEncounter,plan.encSpec,room,L.d+1)
+            if enc then return enc end
+        end
+        Sync.encGen=Sync.encGen+1
+        local result=table.pack(pcall(base,currentRun,room,args,...))
+        Sync.encGen=Sync.encGen-1
+        if not result[1] then error(result[2],0) end
+        if Sync.roomLeader(L.d+1)==me() and type(result[2])=="table" then Sync.sendIndependentEncounter(plan,L.d,room,result[2]) end
+        return table.unpack(result,2,result.n)
+    end
 	local cage = L and L.door and L.door.Room == room and args and args.LegalEncounters
         and ObstacleData and ObstacleData.FieldsRewardCage
         and args.LegalEncounters == ObstacleData.FieldsRewardCage.LegalEncounters
@@ -3954,6 +4057,18 @@ end
 
 function Sync.afterNextSeed()
 	if not online() or not NextSeeds or now() - leaving.t > 30 or not leaving.d then return end
+    local plan=Sync.groupPlan(leaving.d+1)
+    if plan and not plan.special then
+        local room=CurrentRun and CurrentRun.CurrentRoom
+        if Sync.roomLeader(leaving.d+1)==me() then
+            plan.seed,plan.flip=NextSeeds[1],room and room.Flipped
+            Net.sendEvent({e="idseed",run=Sync.route.runId,fd=leaving.d,room=plan.room,s=plan.seed,fp=plan.flip})
+        elseif plan.seed then
+            NextSeeds[1]=plan.seed
+            if room and plan.flip~=nil then room.Flipped=plan.flip end
+        end
+        return
+    end
 	if Net.isHost() then
 		if Sync.route.runId then
 			local msg = { e = "seed", run = Sync.route.runId, fd = leaving.d, s = NextSeeds[1] }
@@ -4004,6 +4119,7 @@ local function startHostRoute(room)
 	if MP_Vows then MP_Vows.send(spec) end
 	spec.bd = type(vows) == "table" and tonumber(vows.BossDifficultyShrineUpgrade) or 0
 	spec.e = "start"
+    spec.independent = cfg().IndependentDoorRewards == true and cfg().FollowHostRoute ~= false and not (CurrentRun and (CurrentRun.ActiveBounty or CurrentRun.IsDreamRun))
 	spec.tb = MP_Trials and MP_Trials.current() or nil
 	spec.run = runId
 	Sync.route.start = spec
@@ -4044,7 +4160,17 @@ function Sync.chooseStartingRoom(base, ...)
 	end
 	if followHostStart() and alike and not hr.start.mid then
 		newRoute(hr.runId)
-		local room = hr.start.room and guard("buildStartRoom", buildRoom, hr.start, 1)
+		local room
+        if hr.start.independent and hr.start.room and Sync.routeKind(hr.start.room)~="special" then
+            local own=base(...)
+            local spec=copyMsg(hr.start)
+            local reward=roomSpec(own)
+            if reward then spec.rew,spec.god,spec.store=reward.rew,reward.god,reward.store end
+            room=guard("buildStartRoom",buildRoom,spec,1,nil,{old=own})
+            if room and own then
+                for _,k in ipairs({"ChosenRewardType","ForceLootName","Reward","RewardStoreName","RewardOverrides","ForcedBoonNames","ForceBoonChosenTrait","IgnoreForceLootName","ForcedReward","RewardPreviewOverride"}) do room[k]=own[k] end
+            end
+        else room = hr.start.room and guard("buildStartRoom", buildRoom, hr.start, 1) end
 		if room then
 			notify("Following " .. playerName(1) .. "'s route")
 			return room
@@ -4179,7 +4305,7 @@ local function spawnGhost(slot, r, t)
 	if g.labelId then
 		pcall(CreateTextBox, {
 			Id = g.labelId, Text = g.label, OffsetX = 0, OffsetY = -166, FontSize = 16,
-			Font = "P22UndergroundSCMedium", Color = color, Justification = "Center",
+			Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", Color = color, Justification = "Center",
 			ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 }, OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
 	end
 	return g
@@ -4193,7 +4319,7 @@ function Sync.glideGhosts()
 	Sync.ghostsGlided = t
 	for slot, g in pairs(Sync.ghosts) do
 		local r = Sync.remote[slot]
-		if r and r.x and r.y and r.m == currentMap() and g.x then
+		if r and r.x and r.y and r.m == currentMap() and g.x and (not Sync.independent() or not inRun() or Sync.groupContains(slot) and r.dp==depth() and r.fr==runTag()) then
 			if r.t ~= g.heard then
 				local gap = g.heard and r.t and r.t - g.heard or 0.05
 				g.gap = math.max(0.035, math.min(0.12, (g.gap or 0.05) * 0.7 + math.min(gap, 0.2) * 0.3))
@@ -4221,6 +4347,7 @@ local function updateGhosts(dt)
 	local t = now()
 	for slot, r in pairs(Sync.remote) do
 		local visible = cfg().ShowOtherPlayers ~= false and Net.players[slot] and r.m == map
+			and (not Sync.independent() or not inRun() or (Sync.groupContains(slot) and r.fr==runTag() and r.dp==depth()))
 			and not r.dead and r.x and t - (r.t or 0) < 3 and not (r.dn and t - (MP_Party.fellAt[slot] or 0) > MP_Party.FALL_TIME)
 		if not visible then
 			destroyGhost(slot)
@@ -4301,7 +4428,7 @@ local function sendLocalState()
 		talk=running and Sync.talking() or nil, fightReady=running and CurrentRun.CurrentRoom.MPReadyFight or nil,
         sn = running and Sync.scene or nil, op = running and Sync.open() or nil,
         er = Net.isHost() and running and CurrentRun.CurrentRoom and Sync.erisRoom(CurrentRun.CurrentRoom) and CurrentRun.CurrentRoom.MPErisSeen or nil,
-        dn = MP_Party.down and true or nil, bz = guard("choosing", MP_Party.choosing) or nil,
+        dn = MP_Party.down and true or nil, fall=MP_Party.down and MP_Party.down.id or nil, imode=Net.isHost() and cfg().IndependentDoorRewards==true or nil, bz = guard("choosing", MP_Party.choosing) or nil,
 	}
 	guard("companion", MP_Pet.state, state)
 	guard("raised", MP_Raised.state, state)
@@ -4319,13 +4446,15 @@ end
 
 local function handleEvent(from, msg)
 	local e = msg.e
+    if e=="idpick" or e=="idplan" or e=="idenc" or e=="idseed" or e=="idready" then Sync.independentEvent(from,msg) return end
+    if msg.rk==Sync.room.key and msg.rk~=nil and not Sync.groupContains(from) then return end
 	if e == "dreamBlocked" then Sync.dreamNotice() return end
 	if EVENTS[e] then EVENTS[e](from, msg) return end
 	if e=="bossGate" or e=="bossSnapshot" or e=="roomSnapshot" or e=="retryRoom" or e=="finishedRoom" or e=="bossHp" then Sync.checkEvent(from,msg)
     elseif e == "anim" then
 		MP_Avatar.receive(from, msg)
 	elseif e == "extras" then
-		if from == 1 and type(msg.rk) == "string" then Sync.extras = { [1] = msg } end
+		if from == Sync.roomLeader() and type(msg.rk) == "string" then Sync.extras = Sync.extras or {} Sync.extras[from] = msg end
 	elseif e == "inRoom" then
 		Sync.readyIn[from] = msg.rk
 	elseif e == "shot2" then
@@ -4368,19 +4497,19 @@ local function handleEvent(from, msg)
         MP_Patterns.receive(from,msg)
     elseif e == "ambush" and msg.rk == Sync.room.key then
         Sync.ambush()
-    elseif e == "onFeet" and Net.isHost() and msg.rk == Sync.room.key and type(msg.k) == "string" and #msg.k <= 120 then
+    elseif e == "onFeet" and Sync.isRoomLeader() and msg.rk == Sync.room.key and type(msg.k) == "string" and #msg.k <= 120 then
         local r = Sync.room
         r.gate = r.gate or {}
         r.gate[msg.k] = r.gate[msg.k] or {}
         r.gate[msg.k][from] = true
-    elseif e == "begun" and from == 1 and not Net.isHost() and msg.rk == Sync.room.key and type(msg.k) == "string" then
+    elseif e == "begun" and from == Sync.roomLeader() and not Sync.isRoomLeader() and msg.rk == Sync.room.key and type(msg.k) == "string" then
         Sync.room.begun = Sync.room.begun or {}
         Sync.room.begun[msg.k] = true
     elseif e == "maw" then
         MP_Combat.receiveMaw(from,msg)
     elseif e == "wind" or e == "shot" or e == "gust" or e == "act" or e == "turned" or e == "spent" or e == "lead" or e == "bossBody" then
         MP_Combat.receive(from,msg)
-    elseif e == "recover" and from == 1 and not Net.isHost() then
+    elseif e == "recover" and from == Sync.roomLeader() and not Sync.isRoomLeader() then
         Sync.recoverEnemy(msg)
     elseif e == "cage" and from == 1 and not Net.isHost() and msg.run == Sync.hostRoute.runId then
         local hr = Sync.hostRoute
@@ -4534,7 +4663,8 @@ function Sync.processInbox()
 			-- 0.1.3 and older sent the last run's death flag from the Crossroads too.
 			r.dead = (m.dead and m.ir) and true or false
 			r.mp, r.mm, r.dn, r.bz, r.p = m.mp, m.mm, m.dn, m.bz, m.p
-			r.zag = m.zag==true
+			r.fall,r.imode=m.fall,m.imode==true
+            r.zag = m.zag==true
 			r.er = m.er==true
 			r.sn, r.op = m.sn, m.op==true
 			r.sh, r.gd, r.tk = m.sh==true, tonumber(m.gd), tonumber(m.tk) -- in a shop, with this much gold and these tokens
@@ -4609,7 +4739,7 @@ local lastTick = 0
 -- Snapshot only previously spawned ordinary enemies, keyed by wave. Ordered
 -- delivery keeps damage sent before this snapshot ahead of it on the same link.
 function Sync.sendRecovery(slot)
-    if not Net.isHost() or not Sync.route.runId or not Sync.room.key then return end
+    if not Sync.isRoomLeader() or not Sync.groupContains(slot) or not Sync.route.runId or not Sync.room.key then return end
     local scope=Sync.checkScope()
     if scope then
         send({e="roomSnapshot",scope=scope,to=slot,n=Sync.room.party,mult=Sync.room.mult})
@@ -4644,6 +4774,7 @@ function Sync.recoverEnemy(m)
 end
 
 function Sync.afterRejoin()
+    if Sync.independent() and Sync.indPick and Sync.indPick.msg then Net.sendEvent(copyMsg(Sync.indPick.msg)) end
     if Sync.route.runId and not Net.isHost() then send({e="retryRoom",tag=runTag()}) end
 	local queued = Sync.outbox
 	Sync.outbox = {}
@@ -4933,6 +5064,316 @@ local function goThrough(door)
 	end)
 end
 
+-- All choices are coordinated by the lobby host, including when that player
+-- is in a shop and a different player leads the fighting group.
+Sync.INDEPENDENT_WAIT=120
+
+function Sync.routePlans(picks, members, reunion)
+    local slots={}
+    for slot,pick in pairs(picks) do if members[slot] then slots[#slots+1]=slot end end
+    table.sort(slots,function(a,b)
+        local ad,bd=picks[a].fd or 0,picks[b].fd or 0
+        return ad==bd and a<b or ad>bd
+    end)
+    if #slots==0 then return {} end
+    local special,combat,other=false,nil,false
+    for _,slot in ipairs(slots) do
+        local kind=Sync.routeKind(picks[slot].room,picks[slot].rew)
+        if kind=="special" then special=true
+        elseif kind=="combat" then combat=combat or slot
+        else other=true end
+    end
+    local incompatible=reunion and combat and other
+    if not combat then
+        local first=Sync.routeKind(picks[slots[1]].room,picks[slots[1]].rew)
+        for _,slot in ipairs(slots) do if Sync.routeKind(picks[slot].room,picks[slot].rew)~=first then special=true end end
+    end
+    if incompatible then special=true end
+    local groups,order={},{}
+    local function group(k,slot)
+        if not groups[k] then groups[k]={lead=slot,members=""} order[#order+1]=k end
+        groups[k].members=groups[k].members..tostring(slot)
+    end
+    if reunion or special then
+        local lead=incompatible and combat or special and members[1] and picks[1] and 1 or slots[1]
+        groups.all={lead=lead,members=""}
+        order={"all"}
+        for _,slot in ipairs(slots) do group("all",slot) end
+    else
+        local hasCombat=false
+        for _,slot in ipairs(slots) do
+            if Sync.routeKind(picks[slot].room,picks[slot].rew)=="combat" then hasCombat=true end
+        end
+        for _,slot in ipairs(slots) do
+            group(hasCombat and Sync.routeKind(picks[slot].room,picks[slot].rew) or "all",slot)
+        end
+    end
+    local plans={}
+    for _,k in ipairs(order) do
+        local g=groups[k]
+        local p=copyMsg(picks[g.lead])
+        p.e,p.members,p.lead,p.split,p.special="idplan",g.members,g.lead,#order>1,special
+        if special and members[1] then p.lead=1 end
+        plans[#plans+1]=p
+    end
+    return plans
+end
+
+function Sync.sendIndependentEncounter(plan,d,room,enc)
+    if not enc or not enc.Name then return end
+    Sync.indGeneratingDepth=d+1
+    local spec=encounterSpec(enc)
+    Sync.indGeneratingDepth=nil
+    spec.e,spec.run,spec.fd,spec.rn="idenc",Sync.route.runId,d,room.Name
+    spec.fp=room.Flipped
+    enc.MPHost={key=encKey(spec.run,d+1,room.Name,enc.Name),cr=spec.cr,sm=spec.sm,extra=spec.extra,roster=spec.roster,scale=spec.scale}
+    plan.encSpec=spec
+    Net.sendEvent(copyMsg(spec))
+end
+
+function Sync.validPick(msg)
+    return type(msg.fd)=="number" and msg.fd>=1 and msg.fd<=200 and msg.fd%1==0
+        and type(msg.room)=="string" and RoomData and type(RoomData[msg.room])=="table"
+end
+
+function Sync.independentEvent(from,msg)
+    if msg.e=="idready" then
+        if Net.isHost() and cfg().IndependentDoorRewards==true and Net.players[from] then
+            Sync.indReady=Sync.indReady or {}
+            Sync.indReady[from]=now()
+        end
+        return
+    end
+    if not Sync.independent() or msg.run~=Sync.route.runId or not Net.players[from] and from~=me()
+        or type(msg.fd)~="number" or msg.fd%1~=0 or msg.fd<1 or msg.fd>200 then return end
+    local d=msg.fd
+    if msg.e=="idpick" then
+        if not Net.isHost() or not Sync.validPick(msg) then return end
+        local r=Sync.remote[from]
+        if from~=me() and (not r or r.fr~=runTag() or (r.dp~=d and r.dp~=d-1) or r.dead or r.dn) then return end
+        Sync.indRounds=Sync.indRounds or {}
+        local round=Sync.indRounds[d] or {picks={},at=now()}
+        Sync.indRounds[d]=round
+        if round.plans then return end
+        round.picks[from]=copyMsg(msg)
+    elseif msg.e=="idplan" then
+        if from~=1 or not Sync.validPick(msg) or type(msg.members)~="string" or not msg.members:match("^[1-4]+$")
+            or type(msg.lead)~="number" or not msg.members:find(tostring(msg.lead),1,true) then return end
+        if not msg.members:find(tostring(me()),1,true) then return end
+        Sync.indPlans=Sync.indPlans or {}
+        if Sync.indPlans[d+1] then return end
+        Sync.indPlans[d+1]=copyMsg(msg)
+        -- The legacy exceptional-room path reads the ordinary host exit.
+        if msg.special and not Net.isHost() then
+            local ex=copyMsg(msg)
+            ex.e,ex.tg,ex.ef="exit",true,true
+            Sync.hostRoute.exits[d]=ex
+        end
+    else
+        local p=Sync.groupPlan(d+1)
+        if not p or Sync.roomLeader(d+1)~=from then return end
+        if msg.e=="idenc" and msg.rn==p.room and type(msg.en)=="string" and EncounterData and EncounterData[msg.en] then
+            p.encSpec=copyMsg(msg)
+            p.flip=msg.fp
+        elseif msg.e=="idseed" and msg.room==p.room and type(msg.s)=="number" then
+            p.seed,p.flip=msg.s,msg.fp
+        end
+    end
+end
+
+function Sync.independentDoor(door)
+    return usableDoor(door) and not door.ReturnToPreviousRoom and not door.ReturnToPreviousRoomName
+        and not door.EncounterCost and not (not MP_Party.down and door.HealthCost and door.HealthCost >= (CurrentRun.Hero.Health or 0)) and not (type(CheckSpecialDoorRequirement)=="function" and CheckSpecialDoorRequirement(door)~=nil)
+        and door.Room.Name and not CurrentRun.CurrentRoom.SkipLoadNextMap
+end
+
+function Sync.independentPick(door)
+    if not Sync.independentHere() or not Net.isActive() or not Sync.independentDoor(door)
+        or not exitsReady(CurrentRun.CurrentRoom) then return false end
+    local d=depth()
+    if Sync.groupPlan(d+1) or Sync.indPick and Sync.indPick.d==d and Sync.indPick.ref==CurrentRun.CurrentRoom then return true end
+    local msg=roomSpec(door.Room)
+    msg.e,msg.run,msg.fd="idpick",Sync.route.runId,d
+    Sync.indPick={d=d,door=door,ref=CurrentRun.CurrentRoom,msg=msg,sentAt=now()}
+    if Net.isHost() then Sync.independentEvent(me(),msg) else Net.sendEvent(copyMsg(msg)) end
+    notify("Door selected - waiting for the party","independent")
+    return true
+end
+
+-- Retain all reward fields chosen on this world, without running a second god
+-- selection (which could consume a keepsake or pick a different deity).
+function Sync.independentRoom(door,plan)
+    local old,here=door.Room,CurrentRun.CurrentRoom
+    if plan.special then
+        if sameRoom(old,plan) then return true end
+        local s=copyMsg(plan)
+        s.ef=true
+        local r,ok=buildRoom(s,depth()+1,here.NextRoomOverrides,{door=door,old=old,chosen=matchedRewards(door)})
+        if not r or not ok then return false end
+        door.Room=r
+        forgetRoom(here,old)
+        recordDoorRoom(here,door,r)
+        return true
+    end
+    if old.Name==plan.room and (old.UseOptionalOverrides==true)==(plan.uo==true) then
+        applyFlags(old,plan.fl)
+        return true
+    end
+    local r=CreateRoom(RoomData[plan.room],{SkipChooseReward=true,SkipChooseEncounter=true,
+        RewardStoreName=old.RewardStoreName,RoomOverrides=here.NextRoomOverrides})
+    if type(r)~="table" then return false end
+    applyFlags(r,plan.fl)
+    if plan.uo and type(r.OptionalOverrides)=="table" then
+        r.UseOptionalOverrides=true
+        for k,v in pairs(r.OptionalOverrides) do r[k]=v end
+    end
+    -- The canonical map must not inherit the other room's no-reward flag,
+    -- shop stock, encounters, or scripts. Only the chosen reward moves.
+    local source=old
+    if Sync.routeKind(old.Name,old.ChosenRewardType)~=Sync.routeKind(plan.room,plan.rew) then
+        -- An unready player assigned on timeout may have only a shop or
+        -- story door here; those rewards cannot spawn in a combat room.
+        local spec=copyMsg(plan)
+        spec.ef=true
+        local ok=giveReward(r,spec,{door=door,old=old,chosen=matchedRewards(door)})
+        if not ok then forgetRoom(here,r) return false end
+        source=nil
+    end
+    if source then
+        for _,k in ipairs({"ChosenRewardType","ForceLootName","Reward","RewardStoreName","RewardOverrides",
+            "ForcedBoonNames","ForceBoonChosenTrait","IgnoreForceLootName","ForcedReward","RewardPreviewOverride"}) do r[k]=source[k] end
+    end
+    if r.ChosenRewardType and r.ChosenRewardType~="Shop" and r.ChosenRewardType~="Story" then r.NoReward=nil end
+    door.Room=r
+    forgetRoom(here,old)
+    recordDoorRoom(here,door,r)
+    return true
+end
+
+function Sync.localDoor(plan)
+    if not CurrentRun or not CurrentRun.CurrentRoom or not exitsReady(CurrentRun.CurrentRoom) then return end
+    local fallback
+    for _,door in ipairs(offeredDoors()) do
+        if Sync.independentDoor(door) then
+            if not plan or Sync.routeKind(door.Room.Name,door.Room.ChosenRewardType)==Sync.routeKind(plan.room,plan.rew) then return door end
+            fallback=fallback or door
+        end
+    end
+    return fallback
+end
+
+function Sync.independentTick()
+    if not Net.isActive() and not Net.isReconnecting() then Sync.indStart=nil Sync.indReady=nil end
+    if Net.isActive() and Sync.indStart then
+        local start=Sync.indStart
+        if start.done or not CurrentHubRoom or now()-start.at>Sync.INDEPENDENT_WAIT+15 then
+            Sync.indStart=nil
+        elseif Net.isHost() then
+            local all=true
+            for slot,r in pairs(Net.players) do
+                if slot~=me() and not (Sync.indReady and Sync.indReady[slot] and now()-Sync.indReady[slot]<Sync.INDEPENDENT_WAIT+15) then all=false end
+            end
+            if all or now()-start.at>=Sync.INDEPENDENT_WAIT then
+                start.done=true
+                Sync.indReady={}
+                thread(function() start.base(start.usee,table.unpack(start.args,1,start.args.n)) end)
+            end
+        elseif Sync.hostRoute.start and Sync.hostRoute.runId~=start.oldRun and hostOnRun(Sync.hostRoute.runId) then
+            local biome=Sync.hostRoute.start.room and Sync.hostRoute.start.room:match("^(%a)_")
+            local own=start.args[1] and start.args[1].StartingBiome or "F"
+            start.done=true
+            if biome and biome~=own then
+                notify("The party chose the other route - select its entrance","independent")
+            else thread(function() start.base(start.usee,table.unpack(start.args,1,start.args.n)) end) end
+        end
+    end
+    if not Sync.independent() or not Net.isActive() or not inRun() or not CurrentRun or CurrentRun.Hero.IsDead then return end
+    local d=depth()
+    if Net.isHost() and Sync.indRounds then
+        -- All live members at this barrier participate, not only those in
+        -- the host's current room. The previous plan identifies reunion.
+        for fd,round in pairs(Sync.indRounds) do
+            if not round.plans then
+                local members,all={},true
+                for slot=1,(Net.MAX_PLAYERS or 4) do
+                    local r=Sync.remote[slot]
+                    if slot==me() and d==fd or Net.players[slot] and round.picks[slot] or Net.players[slot] and r and r.ir and not r.dead
+                        and r.fr==runTag() and (r.dp==fd or r.dp==fd-1) and now()-(r.t or 0)<15 then
+                        members[slot]=true
+                        if not round.picks[slot] and not (slot==me() and MP_Party.down or r and r.dn) then all=false end
+                    end
+                end
+                if now()-round.at>=Sync.INDEPENDENT_WAIT and d==fd and not round.picks[me()] and not MP_Party.down then
+                    local door=Sync.localDoor()
+                    if door and Sync.safeToMove() then Sync.independentPick(door) end
+                end
+                -- Keep a late room participant in this barrier; only allow
+                -- timed-out players to leave on a default door when one exists.
+                if all or now()-round.at>=Sync.INDEPENDENT_WAIT then
+                    local old=Sync.groupPlan(fd)
+                    local plans=Sync.routePlans(round.picks,members,old and old.split)
+                    if #plans>0 then
+                        for slot in pairs(members) do
+                            if not round.picks[slot] then
+                                local chosen
+                                for _,p in ipairs(plans) do
+                                    if Sync.routeKind(p.room,p.rew)=="combat" then chosen=p break end
+                                end
+                                chosen=chosen or plans[1]
+                                chosen.members=chosen.members..tostring(slot)
+                            end
+                        end
+                        round.plans=plans
+                        for _,p in ipairs(plans) do Sync.independentEvent(1,p) Net.sendEvent(copyMsg(p)) end
+                    end
+                end
+            end
+        end
+    end
+    if Sync.indPlans then for fd in pairs(Sync.indPlans) do if fd<d-2 then Sync.indPlans[fd]=nil end end end
+    if Sync.indRounds then for fd in pairs(Sync.indRounds) do if fd<d-2 then Sync.indRounds[fd]=nil end end end
+    local plan=Sync.groupPlan(d+1)
+    local pick=Sync.indPick
+    if not plan and pick and pick.d==d and pick.ref==CurrentRun.CurrentRoom and pick.msg
+        and not Net.isHost() and now()-(pick.sentAt or 0)>2 then
+        pick.sentAt=now()
+        Net.sendEvent(copyMsg(pick.msg))
+    end
+    if plan and not pick and not Sync.goingThrough and (MP_Party.down or Sync.safeToMove()) then
+        local door=Sync.localDoor(plan)
+        if door then pick={d=d,door=door,ref=CurrentRun.CurrentRoom} Sync.indPick=pick end
+    end
+    if pick and (pick.ref~=CurrentRun.CurrentRoom or pick.d~=d) then Sync.indPick=nil return end
+    if not plan or not pick or Sync.goingThrough then return end
+    if not (MP_Party.down or Sync.safeToMove()) or not exitsReady(CurrentRun.CurrentRoom) or not Sync.independentDoor(pick.door) then return end
+    if Sync.roomLeader(d+1)~=me() and (plan.special and not encFor(d) or not plan.special and not plan.encSpec) then
+        -- Entrance generation is leader-first. Its encounter is sent during
+        -- LeaveRoom before map load; then the other worlds use it.
+        plan.waitAt=plan.waitAt or now()
+        if now()-plan.waitAt<Sync.INDEPENDENT_WAIT then return end
+    end
+    if MP_Party.down and pick.door.HealthCost then pick.door.HealthCost=nil end
+    if not Sync.independentRoom(pick.door,plan) then return end
+    if Sync.roomLeader(d+1)~=me() and plan.encSpec then
+        pick.door.Room.Encounter=nil
+        pick.door.Room.Flipped=plan.flip
+    end
+    Sync.indPick=nil
+    goThrough(pick.door)
+end
+
+function Sync.independentStart(base,usee,...)
+    if not CurrentHubRoom or not Net.isActive() or Net.count()<2 or cfg().FollowHostRoute==false then return false end
+    local h=Sync.remote[1]
+    local enabled=Net.isHost() and cfg().IndependentDoorRewards==true or not Net.isHost() and h and h.imode
+    if not enabled or not Net.isHost() and h and h.ir then return false end
+    Sync.indStart={base=base,usee=usee,args=table.pack(...),at=now(),oldRun=Sync.hostRoute.runId}
+    if not Net.isHost() then Net.sendEvent({e="idready"}) end
+    if type(usee)=="table" and usee.ObjectId then pcall(UseableOn,{Id=usee.ObjectId}) end
+    notify("Ready to depart - waiting for the party","independent")
+    return true
+end
+
 -- ------------------------------------------------------- voting on the route
 --
 -- Optional (the host's RouteVote setting). Using a door is a vote for it, and
@@ -5028,7 +5469,7 @@ local function votable(door)
 end
 
 function Sync.votingHere()
-	if not Net.isHost() or not Net.isActive() or cfg().RouteVote ~= true or not Sync.route.runId or not inRun() then return false end
+	if Sync.independentHere() or not Net.isHost() or not Net.isActive() or cfg().RouteVote ~= true or not Sync.route.runId or not inRun() then return false end
 	if #voters() < 2 then return false end
 	local n = 0
 	for _, door in ipairs(offeredDoors()) do if votable(door) then n = n + 1 end end
@@ -5291,7 +5732,7 @@ end
 -- Friend: true when the door was passed on to the host instead of used here.
 local lastPick = 0
 function Sync.pickDoor(door)
-	if Net.isHost() or not Net.isActive() or not following() or not inRun() or cfg().AnyonePicksDoor == false then return false end
+	if Sync.independentHere() or Net.isHost() or not Net.isActive() or not following() or not inRun() or cfg().AnyonePicksDoor == false then return false end
 	if guard("isAutoDoor", Sync.isAutoDoor, door) then return false end
 	local d = depth()
 	local room = CurrentRun.CurrentRoom
@@ -5367,6 +5808,7 @@ end
 
 Sync.PICK_KEEP = 30
 function Sync.hostFollowsPick()
+    if Sync.independentHere() then return end
 	local p = Sync.picked
 	if not p then return end
 	local room = inRun() and CurrentRun.CurrentRoom or nil
@@ -5400,7 +5842,7 @@ end
 -- Friend: the host has gone through a door, so this world follows.
 Sync.FOLLOW_AFTER = 0.4
 function Sync.followThrough()
-	if Net.isHost() or not Net.isActive() or cfg().MoveTogether == false or not following() or not inRun() then return end
+	if Sync.independentHere() or Net.isHost() or not Net.isActive() or cfg().MoveTogether == false or not following() or not inRun() then return end
 	local room = CurrentRun.CurrentRoom
 	if room.Leaving or CurrentRun.Hero.IsDead then return end
 	local d = depth()
@@ -5479,7 +5921,7 @@ function Sync.outsiders()
 		if Net.players[slot] and not r.dead and t - (r.t or 0) < 5 then
 			local with = r.ir and Sync.route.runId and r.fr == runTag()
 			-- in this run, but stuck in another room while the host has been here a while
-			local lost = with and (r.dp or 0) <= depth() and r.m ~= currentMap()
+			local lost = with and (not Sync.independent() or Sync.groupContains(slot)) and (r.dp or 0) <= depth() and r.m ~= currentMap()
 				and Sync.room.at and t - Sync.room.at > Sync.strayDelay(r,currentMap(),depth())
 			if not with or lost then list[#list + 1] = slot end
 		end
@@ -5510,7 +5952,7 @@ end
 
 local lastBring, joinNote = 0, 0
 function Sync.bringFriends()
-	if Sync.dreamBlock() then return end
+	if Sync.dreamBlock() or (Sync.groupPlan() and Sync.groupPlan().split) then return end
 	if not Net.isHost() or not Net.isActive() or Sync.hold or not inRun() or CurrentRun.Hero.IsDead then return end
 	local out = Sync.outsiders()
 	if #out == 0 then Sync.joiningSince = nil return end
@@ -5823,6 +6265,7 @@ function Sync.tick()
 	if MP_FreshConfig and t > (Sync.configAt or 0) then
 		Sync.configAt = t + 5
 		MP_FreshConfig()
+        if MP_Texts and MP_Texts.refresh then MP_Texts.refresh() end
 	end
 	Net.pump()
 	if Net.mySlot then Sync.slot = Net.mySlot end
@@ -5878,7 +6321,8 @@ function Sync.tick()
 		guard("wonElsewhere", Sync.processWon)
 		guard("bringFriends", Sync.bringFriends)
 		guard("followBring", Sync.followBring)
-		guard("routeVote", Sync.voteTick)
+		guard("independentRoute",Sync.independentTick)
+        guard("routeVote", Sync.voteTick)
 		guard("hostFollowsPick", Sync.hostFollowsPick)
 		guard("followThrough", Sync.followThrough)
 	else
@@ -6037,13 +6481,13 @@ Sync.EXTRAS_WAIT = 10
 
 -- Friend: the host's list for this room, or nil while it's still to come.
 function Sync.hostExtras(room)
-	local x = Sync.extras and Sync.extras[1]
+	local x = Sync.extras and Sync.extras[Sync.roomLeader()]
 	return x and x.rk == roomKeyFor(room) and x or nil
 end
 
 function Sync.extrasDue(room)
-	return online() and not Net.isHost() and Sync.route.runId and cfg().FollowHostRoute ~= false and inRun()
-		and CurrentRun.CurrentRoom == room and not Sync.hostExtras(room) and Sync.hostHereOrComing(depth())
+	return online() and not Sync.isRoomLeader() and Sync.route.runId and cfg().FollowHostRoute ~= false and inRun()
+		and CurrentRun.CurrentRoom == room and not Sync.hostExtras(room) and (Sync.independentHere() and Sync.hostInRoom() or not Sync.independentHere() and Sync.hostHereOrComing(depth()))
 end
 
 function Sync.eligibleExtra(letter, base, ...)
@@ -6073,7 +6517,7 @@ function Sync.everyoneOpen()
 	if not Sync.open() then return false end
 	local d, map, t = depth(), currentMap(), now()
 	for slot, r in pairs(Sync.remote) do
-		if Net.players[slot] and r.ir and not r.dead and not r.dn and r.fr == runTag() and t - (r.t or 0) < 15
+		if Net.players[slot] and Sync.groupContains(slot,d) and r.ir and not r.dead and not r.dn and r.fr == runTag() and t - (r.t or 0) < 15
 			and (r.dp == d - 1 or r.dp == d and (r.m ~= map or not r.op)) then return false end
 	end
 	return true
@@ -6082,7 +6526,7 @@ end
 -- Host: enemies that stand in the room from the start don't stir before that.
 -- (Those that come in waves wait in HandleEnemySpawns.)
 function Sync.asleep(u)
-	return Net.isHost() and Net.isActive() and Net.count() > 1 and Sync.route.runId and inRun() and cfg().WaitForParty ~= false
+	return Sync.isRoomLeader() and Net.isActive() and Sync.partySize() > 1 and Sync.route.runId and inRun() and cfg().WaitForParty ~= false
 		and type(u) == "table" and not u.IsBoss and not u.IsAlly and not u.AlwaysTraitor and not u.Charmed
 		and type(u.Name) == "string" and not u.Name:find("^NPC_") and not CurrentRun.CurrentRoom.Leaving
 		and not Sync.everyoneOpen() or false
@@ -6142,7 +6586,7 @@ function Sync.installPlaces(hook)
 				while now() - from < Sync.EXTRAS_WAIT and guard("extrasDue", Sync.extrasDue, room) do rest(0.03, "OnlineCoopExtras") end
 				if prior then Sync.entryStage(prior) end
 			end
-			local host = not Net.isHost() and guard("hostExtras", Sync.hostExtras, room) or nil
+			local host = not Sync.isRoomLeader() and guard("hostExtras", Sync.hostExtras, room) or nil
 			local e = { co = co, host = host, mine = {} }
 			Sync.extrasNow = e
 			if host then
@@ -6151,7 +6595,7 @@ function Sync.installPlaces(hook)
 			-- (where they stand is the same for all already: see together.lua)
 			local res = table.pack(base(run, ...))
 			if Sync.extrasNow == e then Sync.extrasNow = nil end
-			if Net.isHost() then
+			if Sync.isRoomLeader() then
 				local m = { e = "extras", rk = roomKeyFor(room) }
 				for letter in pairs(Sync.EXTRAS) do m[letter] = e.mine[letter] end
 				m.c = room.ChallengeSwitch and room.ChallengeSwitch.Name or nil
@@ -6242,7 +6686,8 @@ function Sync.dreamDoor(base, usee, ...)
 end
 
 local function gateRunStart(base, usee, ...)
-	local reason = guard("escapeBlock", Sync.escapeBlockReason)
+	if Sync.independentStart(base,usee,...) then return end
+    local reason = guard("escapeBlock", Sync.escapeBlockReason)
 	if reason then
 		notify(reason, "escape")
 		-- in case using it switched the exit off
@@ -6391,7 +6836,7 @@ function Sync.checkEvent(from,m)
     if not Net.players[from] or (m.to and m.to~=me()) or not Sync.route.runId then return end
     local r=Sync.room
     if m.e=="retryRoom" then
-        if not Net.isHost() or from==1 or m.tag~=runTag() then return end
+        if (not Net.isHost() and not Sync.isRoomLeader()) or from==me() or m.tag~=runTag() then return end
         r.retried=r.retried or {}
         if now()<(r.retried[from] or 0) then return end
         r.retried[from]=now()+3
@@ -6399,14 +6844,14 @@ function Sync.checkEvent(from,m)
         Sync.sendRecovery(from)
         return
     end
-    if not m.scope or m.scope~=Sync.checkScope() then return end
+    if not Sync.groupContains(from) or not m.scope or m.scope~=Sync.checkScope() then return end
     if m.e=="finishedRoom" then
         r.proof=r.proof or {}
         r.proof[from]=m.scope
         return
     end
     if m.e=="bossHp" then Sync.compareHealth(from,m) return end
-    if from~=1 or Net.isHost() then return end
+    if from~=Sync.roomLeader() or Sync.isRoomLeader() then return end
     if m.e=="roomSnapshot" then
         if type(m.n)=="number" and m.n>=1 and m.n<=4 and type(m.mult)=="number" and m.mult>=1 and m.mult<=20 then
             r.party,r.mult=m.n,m.mult
@@ -6448,20 +6893,20 @@ function Sync.healthWatch(t)
     for key,u in pairs(r.combatUnits or {}) do
         local c=u.IsBoss and u.Checkpoint
         if c and alive(u) and u.MPReg==r.key and type(u.Health)=="number" and type(u.MaxHealth)=="number" and u.MaxHealth>0 then
-            send({e="bossHp",scope=scope,to=not Net.isHost() and 1 or nil,key=key,stage=MP_Combat.stageKey(u),seq=c.seq,hp=u.Health,mh=u.MaxHealth,
+            send({e="bossHp",scope=scope,to=not Sync.isRoomLeader() and Sync.roomLeader() or nil,key=key,stage=MP_Combat.stageKey(u),seq=c.seq,hp=u.Health,mh=u.MaxHealth,
                 ai=u.AIStageActive,ph=u.CurrentPhase})
         end
     end
 end
 
 function Sync.compareHealth(from,m)
-    if from~=1 and not Net.isHost() then return end
+    if from~=Sync.roomLeader() and not Sync.isRoomLeader() then return end
     local r=Sync.room
     local u=r.combatUnits and r.combatUnits[m.key]
     local c=u and u.Checkpoint
     -- which stage the host's is in, for one left behind here (P.behind)
-    if u and from==1 and type(m.ai)=="number" then u.MPHostAt={ai=m.ai,ph=m.ph,t=now()} end
-    if c and from==1 and not Net.isHost() and MP_Contract and cfg().ShareBossPhases and cfg().ShareEnemyDamage~=false
+    if u and from==Sync.roomLeader() and type(m.ai)=="number" then u.MPHostAt={ai=m.ai,ph=m.ph,t=now()} end
+    if c and from==Sync.roomLeader() and not Sync.isRoomLeader() and MP_Contract and cfg().ShareBossPhases and cfg().ShareEnemyDamage~=false
         and alive(u) and m.ai==2 and m.ph==2 and type(m.hp)=="number" and m.hp>0 then
         MP_Contract.follow(r,u,m.ph,false)
     end
@@ -6496,7 +6941,7 @@ function Sync.publish(u,c,to)
 end
 
 function Sync.checkBoss(u,stage,t)
-    if not Net.isHost() or not cfg().ShareBossPhases or not u.CombatKey then return end
+    if not Sync.isRoomLeader() or not cfg().ShareBossPhases or not u.CombatKey then return end
     local scope=Sync.checkScope()
     if not scope then return end
     local r=Sync.room
@@ -6533,14 +6978,14 @@ function Sync.atGate(u)
     if type(u)~="table" or u.IsBoss or not u.CombatKey or not u.MPReg or not r.key or r.begun or (r.gate and r.gate[u.CombatKey]) then return end
     r.gate=r.gate or {}
     r.gate[u.CombatKey]=true
-    Net.sendEvent({e="onFeet",rk=r.key,k=u.CombatKey,to=1})
+    Net.sendEvent({e="onFeet",rk=r.key,k=u.CombatKey,to=Sync.roomLeader()})
 end
 local function gated(r,u)
-    if not Net.isHost() or u.IsBoss or not u.CombatKey or r.begun then return false end
+    if not Sync.isRoomLeader() or u.IsBoss or not u.CombatKey or r.begun then return false end
     local there=r.gate and r.gate[u.CombatKey] or {}
     for slot in pairs(Net.players) do
         local o=Sync.remote[slot]
-        if slot~=1 and not there[slot] and not (o and (o.dead or o.dn or o.ir==false)) then return true end
+        if slot~=me() and Sync.groupContains(slot) and not there[slot] and not (o and (o.dead or o.dn or o.ir==false)) then return true end
     end
     return false
 end
@@ -6586,7 +7031,7 @@ function Sync.barrier(u,activation)
         local gate=not activation and u.IsBoss and cfg().ShareBossPhases and cfg().SharedCombat~=false
             and u.CombatKey and u.ActivationFinished and not u.InTransition and not u.ReachedAIStageEnd
             and stage==MP_Combat.stageKey(u) and not (c and c.open and c.stage==stage)
-            and Net.count()>1 and (Net.isHost() or Net.players[1])
+            and Net.count()>1 and (Sync.isRoomLeader() or Net.players[Sync.roomLeader()])
         local gateOpen=true
         if not activation and not dialogue and not loading and not gate and gated(r,u) then
             r.gateAt=r.gateAt or t
@@ -6608,7 +7053,7 @@ function Sync.barrier(u,activation)
         end
         wait(0.08)
     end
-    if not activation and not u.IsBoss and u.CombatKey and Net.isHost() and Net.isActive() and Sync.route.runId and not (r.begun and r.begun[u.CombatKey]) then
+    if not activation and not u.IsBoss and u.CombatKey and Sync.isRoomLeader() and Net.isActive() and Sync.route.runId and not (r.begun and r.begun[u.CombatKey]) then
         r.begun=r.begun or {}
         r.begun[u.CombatKey]=true
         Net.sendEvent({e="begun",rk=r.key,k=u.CombatKey})
@@ -6626,7 +7071,7 @@ function Sync.checkTick(t)
     end
     if not scope then
         if Sync.requestRecovery and Net.isActive() and Sync.route.runId and not Sync.talking() and not Sync.hold and not Sync.loading and inRun() and not CurrentRun.CurrentRoom.Leaving then
-            if Net.isHost() then Sync.resendRoute(true) else send({e="retryRoom",tag=runTag()}) end
+            if Sync.isRoomLeader() then Sync.resendRoute(true) else send({e="retryRoom",tag=runTag()}) end
             Sync.banner("Checking the party route",2)
         end
         Sync.requestRecovery=nil
@@ -6659,9 +7104,9 @@ function Sync.checkTick(t)
             RemoveInputBlock({Name="OnlineCoopHold"})
             RemoveInputBlock({Name="OnlineCoopJoin"})
             logLine("Recover sync requested "..scope)
-            if Net.isHost() then
+            if Sync.isRoomLeader() then
                 Sync.resendRoute(true)
-                for slot in pairs(Net.players) do if slot~=1 then Sync.sendRecovery(slot) end end
+                for slot in pairs(Net.players) do if slot~=me() and Sync.groupContains(slot) then Sync.sendRecovery(slot) end end
                 Sync.banner("Party state sent",2)
             else
                 r.requested=t
@@ -6707,6 +7152,7 @@ function Sync.waitText(t)
     if not Net.isActive() or Sync.talking() then return end
     local vote=Sync.voteText()
     if vote then return vote end
+    if Sync.independentHere() and Sync.indPick and Sync.indPick.d==depth() then return "Door selected - waiting for the party" end
     if MP_Party.down or t>=(Sync.showWaitUntil or 0) then return end
     for slot,p in pairs(Sync.remote) do
         if p.talk and not p.dn and Net.players[slot] then return "In dialogue - "..MP_Party.shortName(playerName(slot)) end
@@ -6954,7 +7400,7 @@ function Sync.installHooks()
 	if type(game.HandleEncounterPreSpawns) == "function" then
 		hook("HandleEncounterPreSpawns", function(base, enc, ...)
 			local co, main = coroutine.running()
-			if not co or main or not CurrentRun or not Net.isActive() or Net.isHost() then return base(enc, ...) end
+			if not co or main or not CurrentRun or not Net.isActive() or Sync.isRoomLeader() then return base(enc, ...) end
 			local prior = Sync.preSpawns[co]
 			Sync.preSpawns[co] = { thread = co, room = CurrentRun.CurrentRoom, enc = enc }
 			local result = table.pack(base(enc, ...))
@@ -7032,6 +7478,10 @@ function Sync.installHooks()
 		if online() and Sync.route.runId and inRun() and guard("doorInUse", doorInUse) then return end
 		-- a lock that is fought open: no vote and no going through yet
 		if guard("tryLock", MP_Together.tryLock, door) then return base(door, ...) end
+        if Sync.independentHere() then
+            if Sync.goingThrough~=door and guard("independentPick",Sync.independentPick,door) then return end
+            if Sync.goingThrough==door and Sync.groupPlan(depth()+1) then return base(door,...) end
+        end
 		if guard("hostVotes", Sync.hostVotes, door) or guard("pickDoor", Sync.pickDoor, door) then return end
 		if online() and inRun() and guard("tooDear", Sync.tooDear, door) then return base(door, ...) end
 		local poor = Sync.goingThrough ~= door and online() and inRun() and guard("friendCantPay", Sync.friendCantPay, door)

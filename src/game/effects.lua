@@ -8,6 +8,13 @@ local E = {}
 MP_Effects = E
 
 local net = MP_Net
+local function leader()
+    return MP_Sync and MP_Sync.roomLeader and MP_Sync.roomLeader() or 1
+end
+local function authority()
+    if MP_Sync and MP_Sync.isRoomLeader then return MP_Sync.isRoomLeader() end
+    return net.isHost()
+end
 local clock = (rom.socket or require("socket")).gettime
 local function S() return MP_Sync end
 local function L() return MP_Sync.own end
@@ -201,7 +208,7 @@ local TRAPS = { BloodMine = true, LovesickHeart = true, LovesickHeart_Elite = tr
 function E.fuse(u)
 	if type(u) ~= "table" or u.FuseActivated or u.IsDead or u.MPFuse or not shared() then return end
 	-- one that landed right at someone's feet isn't paired with the host's yet
-	if TRAPS[u.Name] and not u.MPTrap and not net.isHost() then u.MPFuseDue = true return end
+	if TRAPS[u.Name] and not u.MPTrap and not authority() then u.MPFuseDue = true return end
 	local k = nameOf(u)
 	if k then net.sendEvent({ e = "fuse", rk = MP_Sync.room.key, k = k, n = u.Name }) end
 end
@@ -209,7 +216,7 @@ end
 function E.receiveFuse(_, m)
 	if not shared() or m.rk ~= MP_Sync.room.key or not ActivateFuse then return end
 	local u = byName(m.k, m.n)
-	if not u and TRAPS[m.n] and not net.isHost() and type(m.k) == "string" and #m.k < 20 then
+	if not u and TRAPS[m.n] and not authority() and type(m.k) == "string" and #m.k < 20 then
 		local room = MP_Sync.room
 		room.fuseDue = room.fuseDue or {}
 		room.fuseDue[m.k] = clock()
@@ -241,7 +248,7 @@ function E.trap(u)
 	local p = GetLocation({ Id = u.ObjectId })
 	if not p or not p.X then return end
 	local room = MP_Sync.room
-	if net.isHost() then
+	if authority() then
 		room.trapN = (room.trapN or 0) + 1
 		local k = tostring(room.trapN)
 		keepTrap(room, u, k)
@@ -254,7 +261,7 @@ function E.trap(u)
 end
 function E.receiveTrap(from, m)
 	local room = MP_Sync.room
-	if from ~= 1 or net.isHost() or not shared() or m.rk ~= room.key or not TRAPS[m.n] or type(m.k) ~= "string" or #m.k > 8
+	if from ~= leader() or authority() or not shared() or m.rk ~= room.key or not TRAPS[m.n] or type(m.k) ~= "string" or #m.k > 8
 		or type(m.x) ~= "number" or type(m.y) ~= "number" or not (math.abs(m.x) < 100000 and math.abs(m.y) < 100000) then return end
 	room.trapTheirs = room.trapTheirs or {}
 	if #room.trapTheirs >= 60 then return end
@@ -301,7 +308,7 @@ end
 function E.tick()
 	local room, t = MP_Sync.room, clock()
 	if room then S().guard("glowTick", E.glowTick, t) end
-	if net.isHost() or not room or not (room.trapMine or room.trapTheirs) then return end
+	if authority() or not room or not (room.trapMine or room.trapTheirs) then return end
 	for i = #(room.trapTheirs or {}), 1, -1 do
 		local h = room.trapTheirs[i]
 		local lit = room.fuseDue and room.fuseDue["t" .. h.k]
@@ -327,7 +334,7 @@ function E.tick()
 		if t - x.t > TRAP_WAIT * 2 then
 			-- the host has none there
 			table.remove(room.trapMine, i)
-			if shared() and not x.u.IsDead and not x.u.FuseActivated and MP_Sync.ghosts[1] then
+			if shared() and not x.u.IsDead and not x.u.FuseActivated and MP_Sync.ghosts[leader()] then
 				x.u.OnDeathFireWeapons = nil
 				thread(Kill, x.u, { SkipDeathWeapons = true, BlockRespawns = true })
 			end
@@ -350,7 +357,7 @@ function E.steady(args)
 	local own = type(args.DataProperties) == "table" and tonumber(args.DataProperties.Speed)
 	base = own or ok and tonumber(base)
 	if not base or base <= 0 then return end
-	local at = (net.isHost() and u.AttackNumber or not net.isHost() and u.RemoteAttack) or 0
+	local at = (authority() and u.AttackNumber or not authority() and u.RemoteAttack) or 0
 	local c = u.MPVary
 	if not c or c.at ~= at then c = { at = at } u.MPVary = c end
 	c[args.Name] = (c[args.Name] or 0) + 1
@@ -409,16 +416,16 @@ end
 
 -- Cover that grows back does so where and when it does at the host's.
 local function hostHere()
-	return not net.isHost() and MP_Sync.ghosts[1] ~= nil and shared()
+	return not authority() and MP_Sync.ghosts[leader()] ~= nil and shared()
 end
 function E.regrow(id, room)
 	local r = MP_Sync.room
 	if r.broke then r.broke[id] = nil end
-	if net.isHost() and shared() then net.sendEvent({ e = "cover", rk = r.key, i = id }) end
+	if authority() and shared() then net.sendEvent({ e = "cover", rk = r.key, i = id }) end
 end
 function E.receiveCover(from, m)
 	local r, cur = MP_Sync.room, CurrentRun and CurrentRun.CurrentRoom
-	if from ~= 1 or net.isHost() or not shared() or m.rk ~= r.key or type(m.i) ~= "number" or not cur or type(cur.RespawningCoverInactiveIds) ~= "table" or not E.coverBase then return end
+	if from ~= leader() or authority() or not shared() or m.rk ~= r.key or type(m.i) ~= "number" or not cur or type(cur.RespawningCoverInactiveIds) ~= "table" or not E.coverBase then return end
 	for k, id in pairs(cur.RespawningCoverInactiveIds) do
 		if id == m.i then
 			cur.RespawningCoverInactiveIds[k] = nil
@@ -485,7 +492,7 @@ function E.receiveBump(from, m)
 	local r = MP_Sync.room
 	if not shared() or m.rk ~= r.key or type(m.i) ~= "number" or m.i >= FIRST_NEW or not MapState then return end
 	local who
-	if m.k then who = from == 1 and not net.isHost() and r.byKey and r.byKey[m.k] and r.byKey[m.k].ObjectId
+	if m.k then who = from == leader() and not authority() and r.byKey and r.byKey[m.k] and r.byKey[m.k].ObjectId
 	else who = MP_Sync.ghosts[from] and MP_Sync.ghosts[from].id end
 	local wall = MapState.ActiveObstacles and MapState.ActiveObstacles[m.i]
 	if not who or not wall or wall.GhostWallPresentationCooldown then return end
@@ -552,8 +559,8 @@ end
 -- entered the room, and one that somebody stands on stays down. The host's count.
 function E.lift(base, o, ...)
 	if E.lifting or type(o) ~= "table" or type(o.ObjectId) ~= "number" or not shared() then return base(o, ...) end
-	if not net.isHost() then
-		if MP_Sync.ghosts[1] then return end
+	if not authority() then
+		if MP_Sync.ghosts[leader()] then return end
 		return base(o, ...)
 	end
 	local before = o.ToggledOn
@@ -562,7 +569,7 @@ function E.lift(base, o, ...)
 end
 function E.receiveLift(from, m)
 	local room = MP_Sync.room
-	if from ~= 1 or net.isHost() or not shared() or m.rk ~= room.key or type(m.i) ~= "number" or type(m.on) ~= "boolean" or not ToggleCover then return end
+	if from ~= leader() or authority() or not shared() or m.rk ~= room.key or type(m.i) ~= "number" or type(m.on) ~= "boolean" or not ToggleCover then return end
 	local o = MapState and MapState.ActiveObstacles and MapState.ActiveObstacles[m.i]
 	if type(o) ~= "table" then return end
 	o.MPLift = m.on
@@ -586,14 +593,14 @@ function E.mend(base, args)
 	local u = type(args) == "table" and args.Victim
 	if type(u) ~= "table" or not u.MPReg or not shared() or not (u.CombatKey or u.MPSpawnKey) then return base(args) end
 	if hostHere() then return end
-	if net.isHost() and tonumber(args.Amount) then
+	if authority() and tonumber(args.Amount) then
 		net.sendEvent({ e = "mend", rk = MP_Sync.room.key, k = u.MPSpawnKey, c = u.CombatKey, n = u.Name, a = args.Amount })
 	end
 	return base(args)
 end
 function E.receiveMend(from, m)
 	local r = MP_Sync.room
-	if from ~= 1 or net.isHost() or not shared() or m.rk ~= r.key or type(m.a) ~= "number" or not (m.a > 0 and m.a <= 5000) then return end
+	if from ~= leader() or authority() or not shared() or m.rk ~= r.key or type(m.a) ~= "number" or not (m.a > 0 and m.a <= 5000) then return end
 	local u = m.k and r.byKey[m.k] or m.c and r.combatUnits and r.combatUnits[m.c]
 	if not u or u.Name ~= m.n or u.IsDead or (u.Health or 0) <= 0 or not E.mendBase then return end
 	E.mendBase({ Victim = u, Amount = m.a })

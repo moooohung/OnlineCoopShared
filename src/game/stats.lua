@@ -128,7 +128,7 @@ function St.paint(result)
 	for i, r in ipairs(list) do
 		local y = 78 - h / 2 + i * 36
 		if i % 2 == 1 then panel.rect(0, y, w - 40, 32, { 0.014, 0.031, 0.054, 1 }, 0.9) end
-		panel.text(-w / 2 + 34, y - 1, MP_Party.shortName(r.name), 17, r.name == result.me and MP_Panel.mint or MP_Panel.gold, "Left")
+		panel.text(-w / 2 + 34, y - 1, MP_Party.shortName(r.name), 17, r.name == result.me and MP_Panel.mint or MP_Panel.gold, "Left", true)
 		for c, col in ipairs(COLUMNS) do panel.text(left + (c - 1) * step + 30, y - 1, number(r.row[col[1]]), 15) end
 	end
 	panel.text(0, h / 2 - 26, "{A3}  Close", 15, MP_Panel.mint)
@@ -186,7 +186,7 @@ function St.drawTab(screen)
 		return id
 	end
 	local function text(group, x, y, value, size, color, align, font)
-		CreateTextBox({ Id = node(group, x, y), Text = value, Font = font or "P22UndergroundSCMedium", FontSize = size, Color = color, Justification = align or "Left",
+		CreateTextBox({ Id = node(group, x, y), Text = MP_Texts and MP_Texts.t(value) or value, Font = MP_Texts and MP_Texts.font(font, font ~= nil) or font or "P22UndergroundSCMedium", FontSize = size, Color = color, Justification = align or "Left",
 			ShadowBlur = 0, ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 }, OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
 	end
 	local NUMBERS, pale, soft = "MonospaceNumericP22UndergroundSCMedium", { 1, 0.93, 0.6, 1 }, { 0.945, 0.945, 0.945, 1 }
@@ -309,7 +309,7 @@ function St.install(hook)
 				local button = screen and not screen.Closing and screen.Components["Category" .. St.TAB]
 				if not button then return end
 				St.tabFor = L().runTag()
-				CreateTextBox({ Id = button.Id, Text = "Party", Font = "P22UndergroundSCMedium", FontSize = 20, Color = { 1, 1, 1, 1 }, Justification = "Center",
+				CreateTextBox({ Id = button.Id, Text = MP_Texts and MP_Texts.t("Party") or "Party", Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", FontSize = 20, Color = { 1, 1, 1, 1 }, Justification = "Center",
 					OffsetX = 0, OffsetY = 0, OutlineColor = { 0.113, 0.113, 0.113, 1 }, OutlineThickness = 2, ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 } })
 			end)
 		end

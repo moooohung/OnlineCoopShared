@@ -1,6 +1,10 @@
 return {
   version = 1;
   enabled = true;
+  Language = 'auto';               -- auto, ko, en
+  IndependentDoorRewards = true;  -- independent routes and rewards
+  ReviveOnBoon = true;             -- boon sacrifice
+  ShopTrade = true;                -- shop trade
 
   -- Lobby
   PlayerName = 'Melinoe';

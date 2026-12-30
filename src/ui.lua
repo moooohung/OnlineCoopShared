@@ -10,7 +10,19 @@
 
 local Net, Sync = MP_Net, MP_Sync
 -- Hell2Modding keeps the ImGui bindings and their enums under rom, not in _G.
-local ImGui = rom.ImGui
+local rawImGui = rom.ImGui
+-- Translate display labels only. Preserve widget IDs and value buffers.
+local function overlay(s) return MP_Texts and MP_Texts.overlay(s) or s end
+local ImGui = setmetatable({}, { __index = rawImGui })
+for _, method in ipairs({"Text", "TextWrapped", "Button", "Checkbox", "InputText", "InputInt", "SliderFloat", "CollapsingHeader", "Begin", "BeginMenu"}) do
+    local name = method
+    ImGui[name] = function(label, ...)
+        return rawImGui[name](overlay(label), ...)
+    end
+end
+function ImGui.InputTextWithHint(label, hint, ...)
+    return rawImGui.InputTextWithHint(overlay(label), overlay(hint), ...)
+end
 local ImGuiCond = rom.ImGuiCond
 local ImGuiWindowFlags = rom.ImGuiWindowFlags
 
@@ -262,6 +274,20 @@ local function lobbyBody()
 		ImGui.Separator()
 		ImGui.Text("Party rules (host's settings drive the route)")
 		checkbox("Follow host's route", "FollowHostRoute")
+        local independent, changed = ImGui.Checkbox("Independent door rewards / split rooms", config.IndependentDoorRewards == true)
+        if changed then config.IndependentDoorRewards = independent end
+        local boon, boonChanged = ImGui.Checkbox("Revive instead of a boon", config.ReviveOnBoon == true)
+        if boonChanged then config.ReviveOnBoon = boon end
+        local trade, tradeChanged = ImGui.Checkbox("Shop trade", config.ShopTrade == true)
+        if tradeChanged then config.ShopTrade = trade end
+        local language = config.Language or "auto"
+        if ImGui.Button("Language: " .. language) then
+            config.Language = language == "auto" and "ko" or language == "ko" and "en" or "auto"
+        end
+        if MP_Texts and MP_Texts.language() == "ko" and not MP_Texts.overlayKorean then
+            ImGui.TextWrapped("Korean is enabled in the game. This overlay uses English because the mod loader offers no Korean font loading API.")
+        end
+        if MP_Trade and MP_Trade.overlayAvailable and ImGui.Button("Open shop trade") then MP_Trade.requestOpen = true end
 		checkbox("Host waits for party at doors", "WaitForParty")
 		checkbox("Without voting: any player can pick the door", "AnyonePicksDoor")
 		local vote, voteUsed = ImGui.Checkbox("Host: vote on the next door", config.RouteVote == true)

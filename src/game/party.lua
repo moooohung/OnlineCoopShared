@@ -27,16 +27,34 @@ end
 function P.standing()
 	local list = {}
 	for slot, r in pairs(S().remote) do
-		if sameRun(slot, r) and not r.dn and clock() - (r.t or 0) < 30 then list[#list + 1] = slot end
+		if sameRun(slot, r) and not P.isFallen(slot, r) and clock() - (r.t or 0) < 30 then list[#list + 1] = slot end
 	end
 	table.sort(list)
 	return list
 end
 
+function P.fallScope()
+	if P.fallRun ~= CurrentRun or P.fallTag ~= L().runTag() then
+		P.fallRun, P.fallTag = CurrentRun, L().runTag()
+		P.fallIds, P.risenFalls, P.fellAt = {}, {}, {}
+	end
+end
+
+function P.observedFall(slot)
+	P.fallScope()
+	local r = S().remote[slot]
+	return r and r.fall or P.fallIds[slot]
+end
+
+function P.isFallen(slot, r)
+	local fall = P.observedFall(slot)
+	return r.dn and (not fall or P.risenFalls[slot] ~= fall)
+end
+
 function P.fallen()
 	local list = {}
 	for slot, r in pairs(S().remote) do
-		if sameRun(slot, r) and r.dn then list[#list + 1] = slot end
+		if sameRun(slot, r) and P.isFallen(slot, r) then list[#list + 1] = slot end
 	end
 	table.sort(list, function(a, b)
 		local x, y = P.fellAt[a] or 0, P.fellAt[b] or 0
@@ -46,6 +64,7 @@ function P.fallen()
 	return list
 end
 P.fellAt = {}
+P.fallIds, P.risenFalls = {}, {}
 
 -- In a text, {G}, {A2} and the like become the game's own picture of the key or
 -- button bound to that control. The game draws them for the device used last:
@@ -140,8 +159,8 @@ function P.waitSign(on)
     P.dialogSign=sign
     local id=CreateScreenObstacle({Name="BlankObstacle",Group="HUD_Main",X=ScreenWidth/2,Y=ScreenHeight*0.15+80})
     sign.ids[1]=id
-    CreateTextBox({Id=id,Text=type(on)=="string" and on or "Waiting for everyone to finish dialogue",OffsetY=-80,
-        Font="P22UndergroundSCMedium",FontSize=16,TextSymbolScale=PROMPT_SCALE,Color={1,1,1,1},Justification="Center",
+    CreateTextBox({Id=id,Text=MP_Texts and MP_Texts.t(type(on)=="string" and on or "Waiting for everyone to finish dialogue") or (type(on)=="string" and on or "Waiting for everyone to finish dialogue"),OffsetY=-80,
+        Font=MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium",FontSize=16,TextSymbolScale=PROMPT_SCALE,Color={1,1,1,1},Justification="Center",
         OutlineThickness=2,OutlineColor={0,0,0,1},ShadowColor={0,0,0,1},ShadowOffset={0,2}})
     addPrompt(id,on)
     SetAnimation({DestinationId=id,Name="InteractBacking"})
@@ -149,14 +168,15 @@ end
 
 function P.catchDeath(victim, args)
 	if victim == hero() and MP_Trials and MP_Trials.leaves() then return false end
-	if P.finishing or victim ~= hero() or config.ReviveTokens == false then return false end
+	if P.finishing or victim ~= hero() or (config.ReviveTokens == false and config.ReviveOnBoon ~= true) then return false end
 	if P.down then return true end
 	if not shared() or CurrentRun.Cleared or victim.IsDead then return false end
 	-- the story's own deaths (endings) name no attacker and no damage
 	if type(args) ~= "table" or not (args.Killed or args.AttackerTable or args.AttackerName or args.DamageAmount) then return false end
 	if #P.standing() == 0 then return false end
 	local killer = args.AttackerTable
-	P.down = { at = clock(), room = CurrentRun.CurrentRoom,
+	CurrentRun.MPFallSerial = (CurrentRun.MPFallSerial or 0) + 1
+	P.down = { at = clock(), room = CurrentRun.CurrentRoom, id = CurrentRun.MPFallSerial,
 		by = args.AttackerName or type(killer) == "table" and killer.Name or args.SourceWeapon }
 	CurrentRun.MPDown = true
 	MP_Stats.add("falls", 1)
@@ -169,7 +189,7 @@ function P.catchDeath(victim, args)
 		PlaySound({ Name = "/SFX/DeathDefianceActivate", Id = victim.ObjectId })
 	end)
 	FrameState.RequestUpdateHealthUI = true
-	L().send({ e = "down", run = L().runTag() })
+	L().send({ e = "down", run = L().runTag(), fall = P.down.id })
 	return true
 end
 
@@ -402,7 +422,8 @@ end
 
 function P.tick()
 	local h, t = hero(), clock()
-	if P.asked and t - P.asked.t > 4 then P.asked = nil end
+	if P.asked and P.asked.kind ~= "boon" and (P.asked.run ~= CurrentRun or t - P.asked.t > 4) then P.asked = nil end
+	S().guard("boonRevive", P.boonTick)
 	S().guard("revivePicker",P.choiceTick)
 	S().guard("dimmedToken",P.tokenTick)
 	local d = P.down
@@ -410,7 +431,8 @@ function P.tick()
 		-- a save made while fallen
 		if h and CurrentRun.MPDown and h.ObjectId and L().inRun() and not L().settingUp() and not h.IsDead then
 			if shared() and #P.standing() > 0 then
-				P.down = { at = t - P.FALL_TIME, room = CurrentRun.CurrentRoom }
+				CurrentRun.MPFallSerial = math.max(1, CurrentRun.MPFallSerial or 0)
+				P.down = { at = t - P.FALL_TIME, room = CurrentRun.CurrentRoom, id = CurrentRun.MPFallSerial }
 				P.hold(true)
 			elseif not S().hold and not L().online() then
 				CurrentRun.MPDown = nil
@@ -444,11 +466,20 @@ function P.tick()
 		P.turn(step)
 	end
 	if h.Health ~= 0 then h.Health = 0 FrameState.RequestUpdateHealthUI = true end
-	if CurrentRun.Cleared then P.rise(nil, true) return end
+	if CurrentRun.Cleared then
+		local fall = d.id
+		P.rise(nil, true)
+		CurrentRun.MPReviveOutcomes = CurrentRun.MPReviveOutcomes or {}
+		CurrentRun.MPReviveOutcomes[fall] = { fall = fall }
+		L().send({ e = "risen", run = L().runTag(), fall = fall })
+		return
+	end
 	if d.revive and not room.Leaving and not L().settingUp() then
-		local from = d.revive
+		local from, fall, rq = d.revive, d.id, d.reviveRequest
 		P.rise(from)
-		L().send({ e = "risen", run = L().runTag(), by = from })
+		CurrentRun.MPReviveOutcomes = CurrentRun.MPReviveOutcomes or {}
+		CurrentRun.MPReviveOutcomes[fall] = { by = from, fall = fall, rq = rq }
+		L().send({ e = "risen", run = L().runTag(), by = from, fall = fall, rq = rq })
 		S().notify("Revived by " .. L().playerName(from))
 		return
 	end
@@ -471,38 +502,73 @@ end
 function P.tokens() return CurrentRun and tonumber(CurrentRun.MPTokens) or 0 end
 
 function P.useToken(to)
-	if P.down or not shared() or P.asked or P.tokens() < 1 or hero().IsDead then return false end
+	if config.ReviveTokens == false or P.down or not shared() or P.asked or P.tokens() < 1 or not hero() or hero().IsDead then return false end
 	local valid=false
     for _,slot in ipairs(P.fallen()) do if slot==to then valid=true break end end
     if not valid then return false end
-	P.asked = { slot = to, t = clock() }
-	L().send({ e = "revive", run = L().runTag(), to = to })
+	P.asked = { slot = to, t = clock(), fall = P.observedFall(to), kind = "token", run = CurrentRun }
+	L().send({ e = "revive", run = L().runTag(), to = to, fall = P.asked.fall })
 	return true
 end
 
 function P.receive(from, m)
-	if m.run ~= L().runTag() then return end
+	if not shared() or m.run ~= L().runTag() or not net.players[from] then return end
+	P.fallScope()
 	local r = S().remote[from]
 	if m.e == "down" then
+		if m.fall and P.risenFalls[from] == m.fall and P.fallIds[from] == m.fall then return end
 		P.fellAt[from] = clock()
-		if r then r.dn = true end
+		P.fallIds[from], P.risenFalls[from] = m.fall, nil
+		if r then r.dn, r.fall = true, m.fall end
 		S().notify(L().playerName(from) .. " has fallen" .. (P.tokens() > 0 and ". You have a revive token" or ""))
 	elseif m.e == "revive" and m.to == L().me() then
-		if P.down and not P.down.revive then P.down.revive = from end
+		if m.reject then
+			local asked = P.asked
+			if asked and asked.kind == "boon" and asked.slot == from and asked.run == CurrentRun
+				and asked.fall == m.fall and asked.rq == m.rq then P.cancelBoon(asked) end
+			return
+		end
+		if m.rq and (type(m.rq) ~= "number" or m.rq < 1 or m.rq % 1 ~= 0 or type(m.fall) ~= "number") then return end
+		if not P.down or (m.fall and m.fall ~= P.down.id) then
+			local outcome = CurrentRun.MPReviveOutcomes and CurrentRun.MPReviveOutcomes[m.fall]
+			if m.rq and outcome and outcome.fall == m.fall then
+				L().send({ e = "risen", run = L().runTag(), by = outcome.by, fall = outcome.fall, rq = outcome.rq })
+			elseif m.rq then
+				L().send({ e = "revive", run = L().runTag(), to = from, reject = true, fall = m.fall, rq = m.rq })
+			end
+			return
+		end
+		if P.down.revive then return end
+		if r and (not sameRun(from, r) or P.isFallen(from, r)) then return end
+		P.down.revive, P.down.reviveRequest = from, m.rq
 	elseif m.e == "risen" then
-		if r then r.dn = nil end
-		P.fellAt[from] = nil
-		if m.by == L().me() and P.asked and P.asked.slot == from then
-			CurrentRun.MPTokens = math.max(0, P.tokens() - 1)
-			P.asked = nil
-			MP_Stats.add("revives", 1)
-			S().notify("You revived " .. L().playerName(from))
+		local stale = m.fall and P.fallIds[from] and P.fallIds[from] ~= m.fall and (not r or r.fall ~= m.fall)
+		if not stale then
+			if m.fall then P.risenFalls[from] = m.fall end
+			if r then r.dn = nil end
+			P.fellAt[from] = nil
+		end
+		local asked = P.asked
+		if asked and asked.slot == from and asked.run == CurrentRun and (not asked.fall or asked.fall == m.fall) then
+			if asked.kind == "boon" then
+				if m.by == L().me() and m.rq == asked.rq then
+					P.confirmBoon(asked)
+				else
+					P.cancelBoon(asked)
+				end
+			elseif m.by == L().me() and not m.rq then
+				CurrentRun.MPTokens = math.max(0, P.tokens() - 1)
+				P.asked = nil
+				MP_Stats.add("revives", 1)
+				S().notify("You revived " .. L().playerName(from))
+			else
+				P.asked = nil
+			end
 		else
 			S().notify(L().playerName(from) .. " is back")
 		end
 	end
 end
-
 function P.bought()
 	CurrentRun.MPTokens = P.tokens() + 1
 	S().notify("Revive token bought. It works at any time, even mid-fight")
@@ -627,7 +693,7 @@ function P.stock(room, at)
 	data.UseFunctionName, data.UseFunctionNames, data.UseFunctionArgs = nil, { "OnlineCoop_TokenBought" }, { {} }
 	data.ExtractValues, data.GoldConversionEligible, data.UseTextTalkAndSpecial = nil, nil, nil
 	data.OnPurchaseGlobalVoiceLines, data.OnConsumedGlobalVoiceLines = nil, nil
-	data.UseText = "{I} Buy revive token"
+	data.UseText = MP_Texts and MP_Texts.t("{I} Buy revive token") or "{I} Buy revive token"
 	data.PurchaseText = data.UseText
 	data.ResourceCosts = { Money = cost() }
 	local id = SpawnObstacle({ Name = "LastStandDrop", DestinationId = spot, Group = "Standing" })
@@ -635,8 +701,8 @@ function P.stock(room, at)
 	item.CanDuplicate, item.CanReceiveGift = false, false
 	pcall(SetObstacleProperty, { Property = "MagnetismWhileBlocked", Value = 0, DestinationId = id })
 	pcall(SetObstacleProperty, { Property = "Magnetism", Value = 0, DestinationId = id })
-	pcall(CreateTextBox, { Id = id, Text = "Revive Token", FontSize = 18, OffsetY = -112, Color = { 0.63, 1.0, 0.63, 1 },
-		Font = "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
+	pcall(CreateTextBox, { Id = id, Text = MP_Texts and MP_Texts.t("Revive Token") or "Revive Token", FontSize = 18, OffsetY = -112, Color = { 0.63, 1.0, 0.63, 1 },
+		Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
 		OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
 	room.MPTokenId = id
 	S().logLine("Revive token on sale for " .. cost())
@@ -648,11 +714,11 @@ function P.shownToken(id, room)
 	pcall(UseableOff, { Id = id })
 	pcall(SetColor, { Id = id, Color = { 0.35, 0.35, 0.35, 1 } })
 	pcall(SetAlpha, { Id = id, Fraction = 0.6, Duration = 0 })
-	pcall(CreateTextBox, { Id = id, Text = "Revive Token", FontSize = 18, OffsetY = -112, Color = { 0.6, 0.6, 0.6, 1 },
-		Font = "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
+	pcall(CreateTextBox, { Id = id, Text = MP_Texts and MP_Texts.t("Revive Token") or "Revive Token", FontSize = 18, OffsetY = -112, Color = { 0.6, 0.6, 0.6, 1 },
+		Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
 		OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
-	pcall(CreateTextBox, { Id = id, Text = "You already have one", FontSize = 15, OffsetY = -88, Color = { 0.6, 0.6, 0.6, 1 },
-		Font = "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
+	pcall(CreateTextBox, { Id = id, Text = MP_Texts and MP_Texts.t("You already have one") or "You already have one", FontSize = 15, OffsetY = -88, Color = { 0.6, 0.6, 0.6, 1 },
+		Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", Justification = "Center", ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 },
 		OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
 	P.dimmed = { id = id, room = room, gen = S().gen }
 	S().logLine("Revive token not for sale: one is carried already")
@@ -723,7 +789,224 @@ function P.watchFrames(t)
 	end
 end
 
+-- The extra choice is part of the native boon screen, not a second overlay.
+-- Only a confirmed revival spends it. The recipient arbitrates concurrent token
+-- and boon requests and acknowledges precisely one request for that death.
+local BOON_BUTTON = "OnlineCoopReviveBoon"
+local GOD_BOONS = {
+	AphroditeUpgrade = true, ApolloUpgrade = true, AresUpgrade = true,
+	DemeterUpgrade = true, HephaestusUpgrade = true, HeraUpgrade = true,
+	HermesUpgrade = true, HestiaUpgrade = true, PoseidonUpgrade = true, ZeusUpgrade = true,
+}
+local function text(key, ...)
+	if MP_Texts then return MP_Texts.t(key, ...) end
+	return string.format(key, ...)
+end
+
+function P.boonSource(source)
+	return type(source) == "table" and GOD_BOONS[source.Name] == true
+		and not source.StackOnly and not source.OnPressedFunctionNameOverride
+		and source.ObjectId ~= nil and source.DestroyOnPickup == true
+end
+
+local function boonScreen(screen)
+	return config.ReviveOnBoon == true and shared() and net.isActive() and not P.down
+		and hero() and not hero().IsDead and not S().hold and not L().settingUp()
+		and CurrentRun.CurrentRoom and not CurrentRun.CurrentRoom.Leaving
+		and type(screen) == "table" and screen.KeepOpen and not screen.Closing and not screen.ChoiceMade
+		and ActiveScreens and ActiveScreens.UpgradeChoice == screen and screen.MPReviveBuilt
+		and P.boonSource(screen.Source)
+end
+
+local function refreshInput(screen)
+	-- The native input loop registers the component ids on each iteration.
+	-- A button added after the menu opened needs that list refreshed.
+	local name = "ScreenInput" .. (screen.Name or "UpgradeChoice")
+	if NotifyResultsTable and HasWaitUntil and HasWaitUntil(name) and notifyExistingWaiters then
+		NotifyResultsTable[name] = nil
+		notifyExistingWaiters(name)
+	end
+end
+
+function P.removeBoonButton(screen, refresh)
+	local c = screen and screen.Components
+	local b = c and c[BOON_BUTTON]
+	if not b then return end
+	c[BOON_BUTTON] = nil
+	b.OnPressedFunctionName = nil
+	pcall(UseableOff, { Id = b.Id, ForceHighlightOff = true })
+	pcall(Destroy, { Id = b.Id })
+	if refresh then
+		if TeleportCursor and c.PurchaseButton1 then
+			pcall(TeleportCursor, { DestinationId = c.PurchaseButton1.Id, ForceUseCheck = true })
+		end
+		refreshInput(screen)
+	end
+end
+
+function P.boonChoice(screen)
+	if not boonScreen(screen) or P.asked or not screen.Components or not screen.Components.PurchaseButton1 then return end
+	for _, slot in ipairs(P.fallen()) do
+		local fall = P.observedFall(slot)
+		if type(fall) == "number" then return slot, fall end
+	end
+end
+
+function P.refreshBoon(screen)
+	if type(screen) ~= "table" or screen.Closing or screen.ChoiceMade then return end
+	local slot, fall = P.boonChoice(screen)
+	local existing = screen.Components and screen.Components[BOON_BUTTON]
+	if existing and existing.MPReviveSlot == slot and existing.MPReviveFall == fall then return end
+	if not slot then
+		if existing then P.removeBoonButton(screen, true) end
+		return
+	end
+	P.removeBoonButton(screen)
+	local button = CreateScreenComponent({ Name = "ButtonDefault", Group = screen.ButtonGroupName or "Combat_Menu",
+		X = ScreenCenterX - 5, Y = ScreenCenterY + 475, Scale = 1 })
+	screen.Components[BOON_BUTTON] = button
+	button.Screen, button.LootData = screen, screen.Source
+	button.MPReviveSlot, button.MPReviveFall = slot, fall
+	button.OnPressedFunctionName = "OnlineCoop_ReviveBoon"
+	SetInteractProperty({ DestinationId = button.Id, Property = "FreeFormSelectable", Value = true })
+	SetInteractProperty({ DestinationId = button.Id, Property = "FreeFormSelectOffsetX", Value = 0 })
+	SetInteractProperty({ DestinationId = button.Id, Property = "FreeFormSelectInputMultiplierX", Value = 1 })
+	AttachLua({ Id = button.Id, Table = button })
+	CreateTextBox({ Id = button.Id, Text = text("Revive a friend instead of taking a boon (%s)", P.shortName(L().playerName(slot))),
+		Font = MP_Texts and MP_Texts.font("P22UndergroundSCMedium") or "P22UndergroundSCMedium",
+		FontSize = 18, Width = 430, Justification = "Center", OffsetY = -3, Color = { 1, 1, 1, 1 },
+		OutlineThickness = 2, OutlineColor = { 0, 0, 0, 1 } })
+	refreshInput(screen)
+end
+
+function P.boonPending(screen)
+	local asked = P.asked
+	return asked and asked.kind == "boon" and asked.screen == screen
+end
+
+function P.selectBoon(screen, button)
+	local slot, fall = P.boonChoice(screen)
+	if not slot or button ~= screen.Components[BOON_BUTTON] or slot ~= button.MPReviveSlot or fall ~= button.MPReviveFall then
+		P.refreshBoon(screen)
+		return false
+	end
+	CurrentRun.MPBoonReviveSerial = (CurrentRun.MPBoonReviveSerial or 0) + 1
+	P.asked = { kind = "boon", t = clock(), run = CurrentRun, room = CurrentRun.CurrentRoom,
+		screen = screen, slot = slot, fall = fall, rq = CurrentRun.MPBoonReviveSerial }
+	P.removeBoonButton(screen, true)
+	L().send({ e = "revive", run = L().runTag(), to = slot, fall = fall, rq = P.asked.rq })
+	S().notify(text("Waiting to revive %s", L().playerName(slot)))
+	return true
+end
+
+function P.cancelBoon(asked)
+	if P.asked ~= asked then return end
+	P.asked = nil
+	S().notify(text("The friend is no longer fallen"))
+	if ActiveScreens and ActiveScreens.UpgradeChoice == asked.screen then P.refreshBoon(asked.screen) end
+end
+
+function P.boonTick()
+	local asked = P.asked
+	if asked and asked.kind == "boon" then
+		-- Retry the same transaction until the recipient reports the decision.
+		-- A disconnect is not a rejection: the recipient may already have risen.
+		if asked.run ~= CurrentRun or asked.room ~= CurrentRun.CurrentRoom
+			or not ActiveScreens or ActiveScreens.UpgradeChoice ~= asked.screen then
+			P.asked = nil
+		elseif shared() and net.isActive() and clock() - asked.t > 2 then
+			asked.t = clock()
+			L().send({ e = "revive", run = L().runTag(), to = asked.slot, fall = asked.fall, rq = asked.rq })
+		end
+		return
+	end
+	local screen = ActiveScreens and ActiveScreens.UpgradeChoice
+	if screen and screen.MPReviveBuilt then P.refreshBoon(screen) end
+end
+
+function P.confirmBoon(asked)
+	if P.asked ~= asked then return end
+	if not ActiveScreens or ActiveScreens.UpgradeChoice ~= asked.screen or asked.screen.ChoiceMade
+		or asked.run ~= CurrentRun or asked.room ~= CurrentRun.CurrentRoom then
+		P.cancelBoon(asked)
+		return
+	end
+	local screen = asked.screen
+	local source = screen.Source
+	-- ChoiceMade is set before any presentation yields; the ordinary choice
+	-- handler is also guarded against a queued mouse/controller selection.
+	screen.ChoiceMade, screen.MPReviveSpent = true, true
+	P.asked = nil
+	P.removeBoonButton(screen)
+	if MapState.RoomRequiredObjects then MapState.RoomRequiredObjects[source.ObjectId] = nil end
+	if source.DestroyOnPickup then
+		Destroy({ Id = source.ObjectId })
+		if RemoveScreenEdgeIndicator then RemoveScreenEdgeIndicator(source) end
+	end
+	if source.LastRewardEligible then
+		CurrentRun.LastReward = { Type = "Boon", Name = source.Name, DisplayName = source.Name }
+	end
+	CurrentRun.CurrentRoom.ReplacedTraitSource = nil
+	MP_Stats.add("revives", 1)
+	S().notify("You revived " .. L().playerName(asked.slot))
+	-- The standard close path restores input, invulnerability, HUD and
+	-- waiters. No trait, gold, double reward or boon achievement is granted.
+	thread(function()
+		if CurrentRun ~= asked.run or ActiveScreens.UpgradeChoice ~= screen then return end
+		CloseUpgradeChoiceScreen(screen, { LootData = source })
+		refreshInput(screen)
+		CurrentLootData = nil
+		if not screen.SkipUpgradePresentationAndExitUnlock and CurrentRun == asked.run
+			and CurrentRun.CurrentRoom == asked.room and CheckRoomExitsReady(asked.room) then
+			UnlockRoomExits(CurrentRun, asked.room)
+		end
+		if SetLightBarColor and hero() then SetLightBarColor({ PlayerIndex = 1, Color = hero().LightBarColor or {0, 0, 0, 0} }) end
+	end)
+end
+
+function P.installBoon(hook)
+	game.OnlineCoop_ReviveBoon = function(screen, button) S().guard("boonChoice", P.selectBoon, screen, button) end
+	hook("CreateBoonLootButtons", function(base, screen, ...)
+		local result = table.pack(base(screen, ...))
+		screen.MPReviveBuilt = true
+		S().guard("boonButton", P.refreshBoon, screen)
+		return table.unpack(result, 1, result.n)
+	end)
+	hook("DestroyBoonLootButtons", function(base, screen, ...)
+		screen.MPReviveBuilt = nil
+		P.removeBoonButton(screen)
+		return base(screen, ...)
+	end)
+	hook("HandleUpgradeChoiceSelection", function(base, screen, ...)
+		if P.boonPending(screen) or screen.ChoiceMade and screen.MPReviveSpent then return end
+		-- Hide the extra choice before ordinary selection yields.
+		P.removeBoonButton(screen)
+		return base(screen, ...)
+	end)
+	hook("CloseUpgradeChoiceScreen", function(base, screen, ...)
+		P.removeBoonButton(screen)
+		screen.MPReviveBuilt = nil
+		return base(screen, ...)
+	end)
+	hook("AttemptPanelReroll", function(base, screen, ...)
+		if P.boonPending(screen) then return end
+		return base(screen, ...)
+	end)
+	hook("UpgradeChoiceScreenOpenTraitTray", function(base, screen, ...)
+		if P.boonPending(screen) then return end
+		return base(screen, ...)
+	end)
+	hook("AttemptOpenUpgradeChoiceBoonInfo", function(base, screen, ...)
+		if P.boonPending(screen) then return end
+		return base(screen, ...)
+	end)
+	hook("UpgradeMouseOverUpgradeChoice", function(base, screen, ...)
+		if P.boonPending(screen) or screen.ChoiceMade and screen.MPReviveSpent then return end
+		return base(screen, ...)
+	end)
+end
 function P.install(hook)
+	P.installBoon(hook)
 	game.OnlineCoop_TokenBought = function() S().guard("tokenBought", P.bought) end
 	hook("LockCamera", function(base, args, ...) return base(S().guard("cameraArgs", P.cameraArgs, args) or args, ...) end)
 	hook("PanCamera", function(base, args, ...) return base(S().guard("cameraArgs", P.cameraArgs, args) or args, ...) end)
@@ -809,9 +1092,10 @@ local function paintChoice(c,list)
     end
     local mint,gold={0.54,1,0.84,1},{1,0.84,0.52,1}
     local function text(dy,value,size,color,dx)
+        if MP_Texts then value=MP_Texts.t(value) end
         local id=CreateScreenObstacle({Name="BlankObstacle",Group="HUD_Main",X=x+(dx or 0),Y=y+dy})
         table.insert(c.ids,id)
-        CreateTextBox({Id=id,Text=value,Font="P22UndergroundSCMedium",FontSize=size,TextSymbolScale=PROMPT_SCALE,
+        CreateTextBox({Id=id,Text=value,Font=MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium",FontSize=size,TextSymbolScale=PROMPT_SCALE,
             Color=color,Justification="Center",OutlineColor={0.02,0.04,0.06,1},OutlineThickness=2,
             ShadowColor={0,0,0,1},ShadowOffset={0,2}})
         addPrompt(id,value)
@@ -926,10 +1210,10 @@ function P.hudTick()
     local fallen=P.fallen()
     if not P.down then for _,slot in ipairs(fallen) do slots[#slots+1]=slot end end
     if #slots == 0 then P.clearHUD() return end
-    local key = { tostring(P.watching()), tostring(ScreenWidth), tostring(P.tokens()), tostring(MP_Gifts.offer) }
+    local key = { tostring(P.watching()), tostring(ScreenWidth), tostring(P.tokens()), tostring(MP_Gifts.offer), tostring(MP_Trade and MP_Trade.overlayAvailable), MP_Texts and MP_Texts.language() or "en" }
     for _,slot in ipairs(slots) do
         local r = S().remote[slot]
-        key[#key+1] = slot .. ":" .. tostring(r.p or r.bz or false) .. ":" .. tostring(r.dn) .. ":" .. tostring(S().voteOf(slot) ~= nil) .. tostring(S().isReady(slot)) .. ":" .. labelName(net.players[slot].name)
+        key[#key+1] = slot .. ":" .. tostring(r.p or r.bz or false) .. ":" .. tostring(P.isFallen(slot,r)) .. ":" .. tostring(S().voteOf(slot) ~= nil) .. tostring(S().isReady(slot)) .. ":" .. labelName(net.players[slot].name)
     end
     key = table.concat(key,"|")
     if not panel or panel.room ~= room or panel.key ~= key or not P.hudVisible then
@@ -948,9 +1232,10 @@ function P.hudTick()
             return id
         end
         local gold, mint = {1,0.84,0.52,1}, {0.54,1,0.84,1}
-        local function text(dx,dy,str,size,color,align,number)
+        local function text(dx,dy,str,size,color,align,number,raw)
+            if MP_Texts and not raw then str=MP_Texts.t(str) end
             local id = node(dx,dy)
-            CreateTextBox({ Id=id, Text=str, Font=number and "NumericP22UndergroundSCHeavy" or "P22UndergroundSCMedium",
+            CreateTextBox({ Id=id, Text=str, Font=number and "NumericP22UndergroundSCHeavy" or (MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium"),
                 FontSize=size, TextSymbolScale=PROMPT_SCALE*0.85, Justification=align or "Center", Color=color or {1,1,1,1},
                 OutlineThickness=2, OutlineColor={0.02,0.04,0.06,1}, ShadowColor={0,0,0,1}, ShadowOffset={0,2} })
             addPrompt(id, str)
@@ -960,14 +1245,14 @@ function P.hudTick()
         for i,slot in ipairs(slots) do
             local dy = (i-1)*88+28
             local active = slot == P.watching()
-            text(-151,dy-42,labelName(net.players[slot].name),13,active and mint or gold,"Left")
+            text(-151,dy-42,labelName(net.players[slot].name),13,active and mint or gold,"Left",false,true)
             -- who has voted: the game's own checkmark, in green
             if S().voteOf(slot) or S().isReady(slot) then
                 local tick = node(-168,dy-42,"IncantationPurchasedCheckmark")
                 SetScale({ Id=tick, Fraction=P.TICK_SCALE })
                 SetColor({ Id=tick, Color={0.3,1,0.45,1}, Duration=0 })
             end
-            text(150,dy-42,S().remote[slot].dn and "FALLEN" or S().remote[slot].p and "PAUSED" or S().remote[slot].bz and "CHOOSING" or S().isReady(slot) and "READY" or active and "WATCHING" or "",10,mint,"Right")
+            text(150,dy-42,P.isFallen(slot,S().remote[slot]) and "FALLEN" or S().remote[slot].p and "PAUSED" or S().remote[slot].bz and "CHOOSING" or S().isReady(slot) and "READY" or active and "WATCHING" or "",10,mint,"Right")
             node(0,dy,"HPManaBacking")
             local function meter(anim,offset,field,max)
                 local id = node(5.6,dy+offset,anim)
@@ -989,7 +1274,8 @@ function P.hudTick()
                 text(150,line,P.tokens()>0 and REVIVE_PROMPT or "Sold at Charon's shop",12,mint,"Right")
                 line=line+38
             end
-            if MP_Gifts.offer then text(150,line,"{SI}  Share gold or a token",12,mint,"Right") end
+            if MP_Gifts.offer then text(150,line,"{SI}  Share gold or a token",12,mint,"Right"); line=line+38 end
+            if MP_Trade and MP_Trade.overlayAvailable then text(150,line,"{SI} + Up  Trade",12,mint,"Right") end
         end
         panel.key = key
     end

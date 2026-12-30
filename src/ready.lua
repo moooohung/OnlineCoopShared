@@ -2,6 +2,7 @@
 ---@diagnostic disable: lowercase-global
 -- Runs once when the game's scripts are loaded.
 
+import 'game/texts.lua'
 import 'net/steam.lua'
 import 'game/patterns.lua'
 import 'game/combat.lua'
@@ -16,6 +17,7 @@ import 'game/together.lua'
 import 'game/effects.lua'
 import 'game/builds.lua'
 import 'game/gifts.lua'
+import 'game/trade.lua'
 import 'game/stats.lua'
 import 'game/signal.lua'
 import 'game/ring.lua'

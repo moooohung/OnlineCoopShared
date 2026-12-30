@@ -3,6 +3,13 @@
 local P = {}
 local function finite(v) return type(v)=="number" and math.abs(v)<math.huge end
 local net = MP_Net
+local function leader()
+    return MP_Sync and MP_Sync.roomLeader and MP_Sync.roomLeader() or 1
+end
+local function authority()
+    if MP_Sync and MP_Sync.isRoomLeader then return MP_Sync.isRoomLeader() end
+    return net.isHost()
+end
 MP_Patterns = P
 local now = (rom.socket or require("socket")).gettime
 local contexts = setmetatable({}, {__mode="k"})
@@ -22,7 +29,7 @@ end
 -- game's active-unit limit, location checks and all unit setup on both sides.
 function P.plan(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or config.SharedCombat==false or not MP_Sync.route.runId
+    if from~=leader() or authority() or config.SharedCombat==false or not MP_Sync.route.runId
         or not r.key or m.rk~=r.key or type(m.k)~="number" or type(m.count)~="number"
         or m.count%1~=0 or m.count<0 or m.count>64 or m.k%1~=0 then return end
     r.plans=r.plans or {}
@@ -35,7 +42,7 @@ local function burst(r,seed,u,d)
     local max=d.SpawnsPerBurstMax or d.SpawnsPerBurst
     if not max or max>64 or not d.MaxActiveSpawns then return d end
     local count
-    if net.isHost() then
+    if authority() then
         count=d.SpawnsPerBurstMin and stream(seed):Random(d.SpawnsPerBurstMin,max) or max
         for trait in pairs(d.SpawnCountDampenTraits or {}) do
             local t=HeroHasTrait(trait) and GetHeroTrait(trait)
@@ -72,13 +79,13 @@ local function caller(u,d)
     if u.IsBoss then
         -- the spines around Typhon are called up in the background by his ram
         if d.WeaponName~=u.WeaponName and not d.WeaponName:find("^TyphonHeadAddSummon") then return false end
-        return net.isHost() or MP_Combat.steered(u)
+        return authority() or MP_Combat.steered(u)
     end
     -- An ordinary enemy never calls by itself in a friend's game while the host
     -- is in the same room, even if nothing was heard of it for a moment.
     if not (u.MPSpawnKey or u.CombatKey) then return false end -- (a mini-boss that stood here all along has only the latter)
     if MP_Combat.steered(u) then return true end
-    local host=not net.isHost() and MP_Sync.remote[1]
+    local host=not authority() and MP_Sync.remote[leader()]
     return host and host.m==MP_Sync.mapName and now()-(host.t or 0)<3 or false
 end
 local CALLS={HandleSpawnerBurst=function(d) return d.SpawnerOptions and d.MaxActiveSpawns end,
@@ -94,9 +101,9 @@ local function reach(kind,r,n,u)
         return function() return slot end
     end
     r.reach=r.reach or {}
-    if net.isHost() then
-        local slots={1}
-        for slot=2,net.MAX_PLAYERS do if MP_Guard.aimable(slot) then slots[#slots+1]=slot end end
+    if authority() then
+        local slots={net.mySlot or 1}
+        for slot=1,net.MAX_PLAYERS do if slot~=(net.mySlot or 1) and MP_Guard.aimable(slot) then slots[#slots+1]=slot end end
         r.reach[n]=slots[1+MP_Sync.hashText(r.key.."|reach|"..n)%#slots]
         net.sendEvent({e="reach",rk=r.key,n=n,slot=r.reach[n]})
     end
@@ -104,7 +111,7 @@ local function reach(kind,r,n,u)
 end
 function P.receiveReach(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or m.rk~=r.key or type(m.n)~="number" or type(m.slot)~="number" then return end
+    if from~=leader() or authority() or m.rk~=r.key or type(m.n)~="number" or type(m.slot)~="number" then return end
     r.reach=r.reach or {}
     if m.n>=1 and m.n<=64 then r.reach[m.n]=m.slot end
 end
@@ -140,7 +147,7 @@ local function scoped(base,kind,owner,weapon,...)
         if kind=="TyphonHeadEggAI" then rng.egg=owner end
     end
     local args=table.pack(...)
-    if CALLS[kind] and net.isHost() and caller(args[1],args[2]) then
+    if CALLS[kind] and authority() and caller(args[1],args[2]) then
         net.sendEvent({e="summon",rk=r.key,sk=owner,w=weapon,n=r.patternCalls[k],f=kind})
     end
     if kind=="HandleSpawnerBurst" and args[2] and (args[1].IsBoss or args[2].MPSummon or caller(args[1],args[2])) then
@@ -192,7 +199,7 @@ end
 
 function P.receive(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or m.rk~=r.key or config.SharedCombat==false
+    if from~=leader() or authority() or m.rk~=r.key or config.SharedCombat==false
         or not MP_Sync.route.runId or type(m.k)~="string" or #m.k>28 or type(m.n)~="string"
         or type(m.x)~="number" or type(m.y)~="number" or not (math.abs(m.x)<100000 and math.abs(m.y)<100000) then return end
     local call=r.calls and r.calls[tonumber(m.k:match("^(%d+)%.") or "")]
@@ -260,7 +267,7 @@ function P.clock(kind,args)
     local every=type(args)=="table" and tonumber(args.CoverChangeInterval)
     if not every or not r.key or not MP_Sync.route.runId or not net.isActive() then return end
     r.clocks=r.clocks or {}
-    if net.isHost() then r.clocks[kind]={every=every} net.sendEvent({e="clock",rk=r.key,k=kind}) return end
+    if authority() then r.clocks[kind]={every=every} net.sendEvent({e="clock",rk=r.key,k=kind}) return end
     local c=r.clocks[kind] or {}
     r.clocks[kind]=c
     c.mine,c.every=now(),every
@@ -286,7 +293,7 @@ function P.boulders(every)
     local r=MP_Sync.room
     if config.SharedCombat==false or not r.key or not MP_Sync.route.runId or not net.isActive() or type(every)~="number" then return every end
     r.boulders=(r.boulders or 0)+1
-    if net.isHost() then net.sendEvent({e="clock",rk=r.key,k="boulder",n=r.boulders}) return every end
+    if authority() then net.sendEvent({e="clock",rk=r.key,k="boulder",n=r.boulders}) return every end
     local host=r.boulderAt and r.boulderAt[r.boulders]
     return host and math.max(0.05,every-(now()-host)) or every
 end
@@ -294,7 +301,7 @@ local paceAt=0
 function P.pace()
     local r=MP_Sync.room
     local c=r.clocks and r.clocks.ScyllaCoverManager
-    if not c or not net.isHost() or not net.isActive() or not MP_Sync.route.runId or now()<paceAt then return end
+    if not c or not authority() or not net.isActive() or not MP_Sync.route.runId or now()<paceAt then return end
     paceAt=now()+1
     local l=left("ScyllaCoverManager")
     if l and l>0.5 then net.sendEvent({e="clock",rk=r.key,k="ScyllaCoverManager",left=l}) end
@@ -326,7 +333,7 @@ end
 local beatAt=0
 function P.beat()
     local r=MP_Sync.room
-    if not net.isHost() or not net.isActive() or not MP_Sync.route.runId or not r.key or now()<beatAt then return end
+    if not authority() or not net.isActive() or not MP_Sync.route.runId or not r.key or now()<beatAt then return end
     beatAt=now()+1
     local list,n
     for _,u in ipairs(r.units or {}) do
@@ -352,13 +359,13 @@ local function keepBeat(r,list)
 end
 function P.receiveClock(from,m)
     local r=MP_Sync.room
-    if from==1 and not net.isHost() and m.rk==r.key and m.k=="beat" then return keepBeat(r,m.list) end
-    if from==1 and not net.isHost() and m.rk==r.key and m.k=="boulder" and type(m.n)=="number" then
+    if from==leader() and not authority() and m.rk==r.key and m.k=="beat" then return keepBeat(r,m.list) end
+    if from==leader() and not authority() and m.rk==r.key and m.k=="boulder" and type(m.n)=="number" then
         r.boulderAt=r.boulderAt or {}
         r.boulderAt[m.n]=now()
         return
     end
-    if from~=1 or net.isHost() or m.rk~=r.key or m.k~="ScyllaCoverManager" then return end
+    if from~=leader() or authority() or m.rk~=r.key or m.k~="ScyllaCoverManager" then return end
     if m.left then P.keepClock(m.k,m.left) return end
     r.clocks=r.clocks or {}
     r.clocks[m.k]=r.clocks[m.k] or {}
@@ -371,7 +378,7 @@ end
 function P.landing(base,room,unit,...)
     local r=MP_Sync.room
     if type(unit)~="table" or unit.Name~="NPC_Athena_01" or not r.key or not MP_Sync.route.runId or not net.isActive() then return base(room,unit,...) end
-    if net.isHost() then
+    if authority() then
         local id=base(room,unit,...)
         if id then net.sendEvent({e="landing",rk=r.key,id=id}) end
         return id
@@ -384,7 +391,7 @@ function P.landing(base,room,unit,...)
 end
 function P.receiveLanding(from,m)
     local r=MP_Sync.room
-    if from==1 and not net.isHost() and m.rk==r.key and type(m.id)=="number" and m.id<1000000 then r.landing=m.id end
+    if from==leader() and not authority() and m.rk==r.key and type(m.id)=="number" and m.id<1000000 then r.landing=m.id end
 end
 
 -- Typhon's tail comes down a second time once it has caught up with its target,
@@ -394,7 +401,7 @@ function P.tail(args)
     if type(args)~="table" or args.Notify~="TailAttack" or not r.key or not MP_Sync.route.runId or not net.isActive() or config.SharedCombat==false then return args end
     local u=ActiveEnemies[args.Id]
     if not u then return args end
-    if net.isHost() then u.MPTail=true return args end
+    if authority() then u.MPTail=true return args end
     if not MP_Sync.hostInRoom() then return args end
     args=ShallowCopyTable(args)
     if r.tailAt and now()-r.tailAt.t<2.5 then
@@ -414,12 +421,12 @@ end
 function P.tailStrikes(u,name)
     if type(u)~="table" or not u.MPTail or name~="Enemy_TyphonTail_ImpalePreFire" then return end
     u.MPTail=nil
-    local p=net.isHost() and GetLocation({Id=u.ObjectId})
+    local p=authority() and GetLocation({Id=u.ObjectId})
     if p and p.X then net.sendEvent({e="tail",rk=MP_Sync.room.key,x=p.X,y=p.Y}) end
 end
 function P.receiveTail(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or m.rk~=r.key or type(m.x)~="number" or type(m.y)~="number" or not (math.abs(m.x)<100000 and math.abs(m.y)<100000) then return end
+    if from~=leader() or authority() or m.rk~=r.key or type(m.x)~="number" or type(m.y)~="number" or not (math.abs(m.x)<100000 and math.abs(m.y)<100000) then return end
     local u=r.tail
     if u and u.MPTail and ActiveEnemies[u.ObjectId]==u then
         P.tailHere(u,m)
@@ -435,7 +442,7 @@ end
 
 function P.summon(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or m.rk~=r.key or type(m.sk)~="string" or type(m.w)~="string"
+    if from~=leader() or authority() or m.rk~=r.key or type(m.sk)~="string" or type(m.w)~="string"
         or type(m.n)~="number" or m.n%1~=0 or m.n<1 or m.n>10000 or not CALLS[m.f] then return end
     local u=r.byKey[m.sk] or (r.combatUnits and r.combatUnits[m.sk])
     local w=WeaponDataEnemies and WeaponDataEnemies[m.w]
@@ -505,7 +512,7 @@ local function placed(scope,a,id)
     local r=scope.room
     r.summonKeys=r.summonKeys or {}
     r.summonKeys[id]={name=a.Name,key="summon."..k}
-    if net.isHost() then
+    if authority() then
         local p=GetLocation({Id=id})
         if p and p.X then net.sendEvent({e="burst",rk=scope.room.key,k=k,n=a.Name,x=p.X,y=p.Y,egg=scope.egg}) end
     else
@@ -597,7 +604,7 @@ local function picks(u)
 end
 function P.receivePick(from,m)
     local r=MP_Sync.room
-    if from~=1 or net.isHost() or m.rk~=r.key or type(m.k)~="string" or type(m.i)~="number" or type(m.w)~="string"
+    if from~=leader() or authority() or m.rk~=r.key or type(m.k)~="string" or type(m.i)~="number" or type(m.w)~="string"
         or not (WeaponData and WeaponData[m.w]) then return end
     r.picks=r.picks or {}
     local q=r.picks[m.k] or {}
@@ -643,7 +650,7 @@ function P.behind(u)
 end
 function P.hurry()
     local r=MP_Sync.room
-    if net.isHost() then return end
+    if authority() then return end
     for _,u in ipairs(r.units or {}) do
         if u.IsBoss and u.CombatKey and not u.IsDead and not u.InTransition and MP_Combat.steered(u) then P.behind(u) end
     end
@@ -667,7 +674,7 @@ end
 local function pick(u,own,series)
     if not picks(u) then return own end
     local r=MP_Sync.room
-    if net.isHost() then
+    if authority() then
         u.Picked=(u.Picked or 0)+1
         local c=u.WeaponComboData and (u.ActiveWeaponCombo or series or u.WeaponHistory and u.WeaponHistory[#u.WeaponHistory]) or nil
         net.sendEvent({e="nextAttack",rk=r.key,k=u.CombatKey,i=u.Picked,w=own,stage=u.CurrentPhase,ai=u.AIStageActive,th=u.AIEndHealthThreshold,
@@ -727,12 +734,12 @@ local function prometheus()
     end
 end
 function P.omega()
-    if net.isHost() or not net.isActive() or not MP_Sync.route.runId then return end
+    if authority() or not net.isActive() or not MP_Sync.route.runId then return end
     local u=prometheus()
     if u and MP_Combat.steered(u) then net.sendEvent({e="startle",rk=MP_Sync.room.key,k=u.CombatKey}) end
 end
 function P.breaker(base,u,args,context,...)
-    if net.isHost() or type(u)~="table" or not u.IsBoss or type(args)~="table" or not MP_Combat.steered(u) then return base(u,args,context,...) end
+    if authority() or type(u)~="table" or not u.IsBoss or type(args)~="table" or not MP_Combat.steered(u) then return base(u,args,context,...) end
     CheckDamageInWindow(u,MergeTables(args,{TriggerOnly=true}),context)
     local need=args.Requirements or {}
     if need.HasEffect and not (u.ActiveEffects or {})[need.HasEffect] or need.HasEffectFalse and (u.ActiveEffects or {})[need.HasEffectFalse] then return false end
@@ -742,7 +749,7 @@ function P.breaker(base,u,args,context,...)
 end
 function P.receiveStartle(from,m)
     local r=MP_Sync.room
-    local u=net.isHost() and m.rk==r.key and r.combatUnits and r.combatUnits[m.k]
+    local u=authority() and m.rk==r.key and r.combatUnits and r.combatUnits[m.k]
     if not u or not u.IsBoss or u.IsDead or u.InTransition or ActiveEnemies[u.ObjectId]~=u then return end
     if not m.w then
         if u.Name=="Prometheus" and notifyExistingWaiters then notifyExistingWaiters("ChargeManaWeaponFire") end
@@ -947,9 +954,9 @@ function P.install(hook)
                     slot.AIDataOverrides.MPSlot=i
                 end
             end
-            if kind=="PrometheusPostAttackForesight" and not net.isHost() and MP_Combat.steered(u) then return end
+            if kind=="PrometheusPostAttackForesight" and not authority() and MP_Combat.steered(u) then return end
             local key=type(d)=="table" and d.WeaponName or u.CurrentPhase
-            if CALLS[kind] and type(d)=="table" and not d.MPSummon and not net.isHost() and caller(u,d) then
+            if CALLS[kind] and type(d)=="table" and not d.MPSummon and not authority() and caller(u,d) then
                 -- the host's call comes as an event
                 if kind=="UnitSplit" then u.SplitIds=u.SplitIds or {} end
                 return

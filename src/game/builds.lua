@@ -11,6 +11,18 @@ local function L() return MP_Sync.own end
 B.mates = {}   -- slot -> { name =, list = { { n =, r =, s = } }, has = { trait -> true } }
 local CHUNK = 700
 
+-- Shared wire representation for one boon. Trades require the exact canonical
+-- single item, rather than accepting a partial build-list match.
+function B.packTrait(t)
+    return t.n .. ":" .. (t.r or "") .. ":" .. t.s
+end
+function B.unpackTrait(s)
+    if type(s) ~= "string" then return nil end
+    local n, r, raw = s:match("^([%w_]+):([%w_]+):(%d+)$")
+    local count = tonumber(raw)
+    if not count or count < 1 or count > 1000 or tostring(count) ~= raw then return nil end
+    return { n = n, r = r, s = count }
+end
 -- "ZeusWeaponBoon:Rare:2,..." for everything the game would show an icon for
 function B.own()
 	local hero = CurrentRun and CurrentRun.Hero
@@ -30,7 +42,7 @@ function B.own()
 	end
 	table.sort(order, function(a, b) if a.slot ~= b.slot then return a.slot < b.slot end return a.n < b.n end)
 	local out = {}
-	for i, c in ipairs(order) do if i <= 60 then out[#out + 1] = c.n .. ":" .. c.r .. ":" .. c.s end end
+	for i, c in ipairs(order) do if i <= 60 then out[#out + 1] = B.packTrait(c) end end
 	-- the arcana cards laid out ("@": earlier versions of the mod pass over these)
 	local cards = {}
 	for name, state in pairs(GameState and GameState.MetaUpgradeState or {}) do
@@ -121,7 +133,7 @@ function B.viewTick()
 	view = MP_Panel.open(LEFT + wide / 2, ScreenHeight - BOTTOM - height / 2, wide, height)
 	for c, r in ipairs(rows) do
 		local left, y = (c - 1) * (WIDE + GAP) - wide / 2, 24 - height / 2
-		view.text(left + 14, y, MP_Party.shortName(net.players[r.slot].name), 16, MP_Panel.gold, "Left")
+		view.text(left + 14, y, MP_Party.shortName(net.players[r.slot].name), 16, MP_Panel.gold, "Left", true)
 		for i, item in ipairs(r.m.list) do
 			local line = math.floor((i - 1) / PER_ROW)
 			if line >= r.lines then break end
@@ -258,8 +270,9 @@ function B.nameTabs(screen, added)
 	for _, a in ipairs(added) do
 		local button = screen and not screen.Closing and screen.Components["Category" .. a.full]
 		if button then
-			local size = #a.name > 10 and 13 or #a.name > 6 and 16 or 20
-			CreateTextBox({ Id = button.Id, Text = a.name, Font = "P22UndergroundSCMedium", FontSize = size, Color = { 1, 1, 1, 1 }, Justification = "Center",
+			local _, count = a.name:gsub("[%z\1-\127\194-\244]", "")
+            local size = count > 10 and 13 or count > 6 and 16 or 20
+			CreateTextBox({ Id = button.Id, Text = a.name, Font = MP_Texts and MP_Texts.font() or "P22UndergroundSCMedium", FontSize = size, Color = { 1, 1, 1, 1 }, Justification = "Center",
 				Width = 100, OffsetX = 0, OffsetY = 0, OutlineColor = { 0.113, 0.113, 0.113, 1 }, OutlineThickness = 2, ShadowColor = { 0, 0, 0, 1 }, ShadowOffset = { 0, 2 } })
 		end
 	end
